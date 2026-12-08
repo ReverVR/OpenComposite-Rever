@@ -1,0 +1,382 @@
+diff --git a/OpenOVR/Misc/rever_dxgi_factory.h b/OpenOVR/Misc/rever_dxgi_factory.h
+new file mode 100644
+--- /dev/null
++++ b/OpenOVR/Misc/rever_dxgi_factory.h
+@@ -0,0 +1,265 @@
++// Rever VR - Max Payne 1's OpenComposite (2026-12-03, KB MP1-006, native/opencomposite_rever/README_MP1.md).
++//
++// Max Payne 1 VR (evilSheep, 32-bit) crashed in OpenComposite right after the headset connected (vrclient.dll+0xBB868,
++// reading address 0): inside maxpayne.exe CreateDXGIFactory1 failed and the temporary D3D11 device's adapter search
++// used the null factory. The same code works in Alien: Isolation and Fallout: New Vegas. Every DXGI factory
++// OpenComposite makes for a D3D11 game comes from here instead: CreateDXGIFactory1, then CreateDXGIFactory, then
++// CreateDXGIFactory2, each HRESULT logged. The first time, what could make DXGI fail in this process is logged too:
++// __COMPAT_LAYER, the Windows version this process is told against the real one (a version-lie shim), Windows'
++// compatibility shim DLLs, the loader lock (DXGI answers an error to a factory made inside a DllMain) and where the
++// calls really go (a shim's patched import or a hook's jump). With no factory the callers go on with the default
++// adapter: never a message box or an exit here.
++#pragma once
++
++#ifdef _WIN32
++
++#include "../logging.h"
++
++#include <windows.h>
++
++#include <dxgi.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace rever_dxgi {
++
++// "0x887A0001 DXGI_ERROR_INVALID_CALL (the system's text)"
++inline void DescribeHr(HRESULT hr, char* out, size_t size)
++{
++	static const struct {
++		HRESULT hr;
++		const char* name;
++	} known[] = {
++		{ S_OK, "S_OK" },
++		{ E_FAIL, "E_FAIL" },
++		{ E_NOINTERFACE, "E_NOINTERFACE" },
++		{ E_INVALIDARG, "E_INVALIDARG" },
++		{ E_OUTOFMEMORY, "E_OUTOFMEMORY" },
++		{ E_ACCESSDENIED, "E_ACCESSDENIED" },
++		{ E_NOTIMPL, "E_NOTIMPL" },
++		{ DXGI_ERROR_INVALID_CALL, "DXGI_ERROR_INVALID_CALL" },
++		{ DXGI_ERROR_NOT_FOUND, "DXGI_ERROR_NOT_FOUND" },
++		{ DXGI_ERROR_UNSUPPORTED, "DXGI_ERROR_UNSUPPORTED" },
++		{ DXGI_ERROR_ACCESS_DENIED, "DXGI_ERROR_ACCESS_DENIED" },
++		{ DXGI_ERROR_SDK_COMPONENT_MISSING, "DXGI_ERROR_SDK_COMPONENT_MISSING" },
++	};
++	const char* name = nullptr;
++	for (const auto& entry : known) {
++		if (entry.hr == hr)
++			name = entry.name;
++	}
++	char text[192] = "";
++	DWORD length = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)hr, 0, text,
++	    (DWORD)sizeof(text), nullptr);
++	if (length >= sizeof(text))
++		length = 0;
++	while (length > 0 && (text[length - 1] == '\r' || text[length - 1] == '\n' || text[length - 1] == ' ' || text[length - 1] == '.'))
++		text[--length] = '\0';
++	snprintf(out, size, "0x%08lX%s%s%s%s%s", (unsigned long)hr, name ? " " : "", name ? name : "", length ? " (" : "",
++	    length ? text : "", length ? ")" : "");
++}
++
++// Committed, readable memory for n bytes from p
++inline bool Readable(const void* p, size_t n)
++{
++	MEMORY_BASIC_INFORMATION info = {};
++	if (!p || !VirtualQuery(p, &info, sizeof(info)) || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
++		return false;
++	return (const char*)p + n <= (const char*)info.BaseAddress + info.RegionSize;
++}
++
++// "dxgi.dll+0x1a2b0" for a code address; "<address> (no module)" outside every module (a hook's own memory)
++inline void DescribeAddress(const void* address, char* out, size_t size)
++{
++	HMODULE module = nullptr;
++	char path[MAX_PATH] = "";
++	if (address
++	    && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++	        (LPCSTR)address, &module)
++	    && GetModuleFileNameA(module, path, (DWORD)sizeof(path))) {
++		const char* name = strrchr(path, '\\');
++		snprintf(out, size, "%s+0x%zx", name ? name + 1 : path, (size_t)((const char*)address - (const char*)module));
++	} else {
++		snprintf(out, size, "%p (no module)", address);
++	}
++}
++
++// Where code at p goes when it starts with a jump (E9 rel32, EB rel8, FF 25 indirect: an import thunk, a shim's or a
++// hook's redirection); nullptr when it does not start with one
++inline const void* JumpTarget(const void* p)
++{
++	const unsigned char* code = (const unsigned char*)p;
++	if (!Readable(code, 6))
++		return nullptr;
++	if (code[0] == 0xE9)
++		return code + 5 + *(const int32_t*)(code + 1);
++	if (code[0] == 0xEB)
++		return code + 2 + (int8_t)code[1];
++	if (code[0] == 0xFF && code[1] == 0x25) {
++#ifdef _WIN64
++		const void* const* slot = (const void* const*)(code + 6 + *(const int32_t*)(code + 2));
++#else
++		const void* const* slot = *(const void* const* const*)(code + 2);
++#endif
++		return Readable(slot, sizeof(void*)) ? *slot : nullptr;
++	}
++	return nullptr;
++}
++
++// Where a call to `entry` really goes, hop by hop: "vrclient.dll+0xf4c64 -> dxgi.dll+0x1a2b0". A hop into another
++// module than dxgi.dll is a redirection: a compatibility shim patches imports, MinHook writes a jump at a function's start
++inline void DescribeRoute(const void* entry, char* out, size_t size)
++{
++	size_t used = 0;
++	out[0] = '\0';
++	const void* hop = entry;
++	for (int i = 0; hop && i < 5 && used + 1 < size; ++i) {
++		char where[MAX_PATH + 48];
++		DescribeAddress(hop, where, sizeof(where));
++		const int written = snprintf(out + used, size - used, "%s%s", i ? " -> " : "", where);
++		if (written < 0 || (size_t)written >= size - used)
++			break;
++		used += (size_t)written;
++		hop = JumpTarget(hop);
++	}
++}
++
++// This thread holds the loader lock: we are inside a DllMain (or another loader callback). DXGI answers an error to a
++// factory made there ("DXGI Responses from DLLMain", Microsoft's DXGI overview). Read from the PEB (LoaderLock: 0xA0 on
++// x86, 0x110 on x64; TEB.ProcessEnvironmentBlock is its 13th pointer), the layout every Windows since XP keeps.
++inline bool LoaderLockHeld()
++{
++	const unsigned char* teb = (const unsigned char*)NtCurrentTeb();
++	const unsigned char* peb = teb ? *(const unsigned char* const*)(teb + 12 * sizeof(void*)) : nullptr;
++	if (!peb)
++		return false;
++	const RTL_CRITICAL_SECTION* lock = *(const RTL_CRITICAL_SECTION* const*)(peb + (sizeof(void*) == 8 ? 0x110 : 0xA0));
++	return lock && (DWORD)(ULONG_PTR)lock->OwningThread == GetCurrentThreadId();
++}
++
++inline void ModulePath(const char* name, char* out, size_t size)
++{
++	const HMODULE module = GetModuleHandleA(name);
++	if (!module || !GetModuleFileNameA(module, out, (DWORD)size))
++		snprintf(out, size, "not loaded");
++}
++
++// What could make DXGI fail in this process, logged once (at the first factory asked for)
++inline void LogEnvironment(const char* caller)
++{
++	static std::atomic<bool> logged{ false };
++	if (logged.exchange(true))
++		return;
++
++	char layer[512] = "";
++	const DWORD layerLength = GetEnvironmentVariableA("__COMPAT_LAYER", layer, (DWORD)sizeof(layer));
++	OOVR_LOGF("Rever DXGI: [%s] the process: __COMPAT_LAYER=%s, thread %lu, loader lock held by this thread: %s", caller,
++	    layerLength == 0 ? "(not set)" : (layerLength >= sizeof(layer) ? "(too long)" : layer), GetCurrentThreadId(),
++	    LoaderLockHeld() ? "YES (inside a DllMain: DXGI refuses factories there)" : "no");
++
++	OSVERSIONINFOW told = {};
++	told.dwOSVersionInfoSize = sizeof(told);
++#pragma warning(push)
++#pragma warning(disable : 4996) // GetVersionEx is deprecated: what Windows tells this process is the point here
++	const BOOL toldOk = GetVersionExW(&told);
++#pragma warning(pop)
++	RTL_OSVERSIONINFOW real = {};
++	real.dwOSVersionInfoSize = sizeof(real);
++	typedef LONG(WINAPI * RtlGetVersionFn)(RTL_OSVERSIONINFOW*);
++	const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
++	const RtlGetVersionFn rtlGetVersion = ntdll ? (RtlGetVersionFn)GetProcAddress(ntdll, "RtlGetVersion") : nullptr;
++	const bool realOk = rtlGetVersion && rtlGetVersion(&real) == 0;
++	const char* verdict = "unknown";
++	if (toldOk && realOk) {
++		if (told.dwMajorVersion == real.dwMajorVersion && told.dwMinorVersion == real.dwMinorVersion
++		    && told.dwBuildNumber == real.dwBuildNumber)
++			verdict = "the same: no version lie";
++		else if (told.dwMajorVersion == 6 && told.dwMinorVersion == 2
++		    && (real.dwMajorVersion > 6 || (real.dwMajorVersion == 6 && real.dwMinorVersion > 2)))
++			verdict = "Windows 8's answer to an exe without a Windows 10 manifest (normal, not a shim)";
++		else
++			verdict = "DIFFERENT: a version-lie compatibility shim";
++	}
++	OOVR_LOGF("Rever DXGI: Windows version told to this process (GetVersionEx) %lu.%lu.%lu, real (RtlGetVersion) %lu.%lu.%lu: %s",
++	    toldOk ? told.dwMajorVersion : 0ul, toldOk ? told.dwMinorVersion : 0ul, toldOk ? told.dwBuildNumber : 0ul,
++	    realOk ? real.dwMajorVersion : 0ul, realOk ? real.dwMinorVersion : 0ul, realOk ? real.dwBuildNumber : 0ul, verdict);
++
++	static const char* const shimModules[] = { "apphelp.dll", "AcLayers.dll", "AcGenral.dll", "AcSpecfc.dll", "AcXtrnal.dll" };
++	char shims[256] = "";
++	size_t used = 0;
++	for (const char* name : shimModules) {
++		const int written = snprintf(shims + used, sizeof(shims) - used, "%s%s %s", used ? ", " : "", name,
++		    GetModuleHandleA(name) ? "LOADED" : "no");
++		if (written < 0 || (size_t)written >= sizeof(shims) - used)
++			break;
++		used += (size_t)written;
++	}
++	OOVR_LOGF("Rever DXGI: Windows' compatibility shim DLLs in this process: %s", shims);
++
++	char path[MAX_PATH];
++	ModulePath("dxgi.dll", path, sizeof(path));
++	OOVR_LOGF("Rever DXGI: dxgi.dll = %s", path);
++	ModulePath("d3d11.dll", path, sizeof(path));
++	OOVR_LOGF("Rever DXGI: d3d11.dll = %s", path);
++
++	char route[1024];
++	DescribeRoute(reinterpret_cast<const void*>(&CreateDXGIFactory1), route, sizeof(route));
++	OOVR_LOGF("Rever DXGI: CreateDXGIFactory1 as this DLL calls it: %s", route);
++	DescribeRoute(reinterpret_cast<const void*>(&CreateDXGIFactory), route, sizeof(route));
++	OOVR_LOGF("Rever DXGI: CreateDXGIFactory as this DLL calls it: %s", route);
++	const HMODULE dxgi = GetModuleHandleA("dxgi.dll");
++	static const char* const exports[] = { "CreateDXGIFactory1", "CreateDXGIFactory", "CreateDXGIFactory2" };
++	for (const char* name : exports) {
++		const FARPROC proc = dxgi ? GetProcAddress(dxgi, name) : nullptr;
++		if (proc)
++			DescribeRoute(reinterpret_cast<const void*>(proc), route, sizeof(route));
++		OOVR_LOGF("Rever DXGI: %s exported by dxgi.dll: %s", name, proc ? route : "not exported");
++	}
++}
++
++// The factory from the first of CreateDXGIFactory1, CreateDXGIFactory and CreateDXGIFactory2 that works, as its base
++// interface (all three derive from IDXGIFactory), each answer logged; nullptr when none works (logged: the caller goes
++// on with the default adapter, never a message box or an exit)
++inline IDXGIFactory* CreateFactory(const char* caller)
++{
++	LogEnvironment(caller);
++
++	char text[256];
++	void* factory = nullptr;
++	HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), &factory);
++	DescribeHr(hr, text, sizeof(text));
++	OOVR_LOGF("Rever DXGI: [%s] CreateDXGIFactory1 -> %s, factory %p", caller, text, factory);
++	if (SUCCEEDED(hr) && factory)
++		return static_cast<IDXGIFactory1*>(factory);
++
++	factory = nullptr;
++	hr = CreateDXGIFactory(__uuidof(IDXGIFactory), &factory);
++	DescribeHr(hr, text, sizeof(text));
++	OOVR_LOGF("Rever DXGI: [%s] CreateDXGIFactory -> %s, factory %p", caller, text, factory);
++	if (SUCCEEDED(hr) && factory)
++		return static_cast<IDXGIFactory*>(factory);
++
++	factory = nullptr;
++	typedef HRESULT(WINAPI * CreateFactory2Fn)(UINT, REFIID, void**);
++	const HMODULE dxgi = GetModuleHandleA("dxgi.dll");
++	const CreateFactory2Fn createFactory2 = dxgi ? (CreateFactory2Fn)GetProcAddress(dxgi, "CreateDXGIFactory2") : nullptr;
++	if (createFactory2) {
++		hr = createFactory2(0, __uuidof(IDXGIFactory1), &factory);
++		DescribeHr(hr, text, sizeof(text));
++		OOVR_LOGF("Rever DXGI: [%s] CreateDXGIFactory2 -> %s, factory %p", caller, text, factory);
++		if (SUCCEEDED(hr) && factory)
++			return static_cast<IDXGIFactory1*>(factory);
++	} else {
++		OOVR_LOGF("Rever DXGI: [%s] CreateDXGIFactory2 is not in this dxgi.dll", caller);
++	}
++
++	OOVR_LOGF("Rever DXGI: [%s] no DXGI factory at all: the default adapter instead (no message box, no exit)", caller);
++	return nullptr;
++}
++
++} // namespace rever_dxgi
++
++#endif // _WIN32
+diff --git a/OpenOVR/Reimpl/BaseSystem.cpp b/OpenOVR/Reimpl/BaseSystem.cpp
+--- a/OpenOVR/Reimpl/BaseSystem.cpp
++++ b/OpenOVR/Reimpl/BaseSystem.cpp
+@@ -17,6 +17,7 @@
+ #ifdef SUPPORT_DX
+ #include <dxgi.h> // for GetDefaultAdapterLuid
+ #pragma comment(lib, "dxgi.lib")
++#include "Misc/rever_dxgi_factory.h" // Rever VR: the DXGI factory that survives and logs a failure (KB MP1-006)
+ #endif
+ 
+ // Needed for GetOutputDevice if Vulkan is enabled
+@@ -157,9 +158,15 @@
+ 	XrResult res = xr_ext->xrGetD3D11GraphicsRequirementsKHR(xr_instance, xr_system, &graphicsRequirements);
+ 	OOVR_FAILED_XR_ABORT(res);
+ 
+-	IDXGIFactory* DXGIFactory = nullptr;
+-	HRESULT hr = CreateDXGIFactory(IID_PPV_ARGS(&DXGIFactory));
+-	VALIDATE((hr == ERROR_SUCCESS), "CreateDXGIFactory1 failed");
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-006): the first DXGI factory that works (CreateDXGIFactory1, then
++	// CreateDXGIFactory, then CreateDXGIFactory2), each try logged with what could make DXGI fail in this process; with
++	// none, adapter 0 (the default adapter), logged, instead of VALIDATE's message box and exit
++	IDXGIFactory* DXGIFactory = rever_dxgi::CreateFactory("GetDXGIOutputInfo");
++	if (!DXGIFactory) {
++		OOVR_LOG("Rever DXGI: [GetDXGIOutputInfo] no DXGI factory: adapter index 0 (the default adapter)");
++		*adapterIndex = 0;
++		return;
++	}
+ 
+ 	bool match = false;
+ 	IDXGIAdapter* Adapter = nullptr;
+@@ -183,6 +190,7 @@
+ 
+ 	if (!match)
+ 		OOVR_ABORT("Cannot find graphics card!");
++	OOVR_LOGF("Rever DXGI: [GetDXGIOutputInfo] adapter index %d (OpenXR's LUID)", (int)*adapterIndex);
+ 
+ #undef VALIDATE
+ #else
+diff --git a/DrvOpenXR/tmp_gfx/TemporaryD3D11.cpp b/DrvOpenXR/tmp_gfx/TemporaryD3D11.cpp
+--- a/DrvOpenXR/tmp_gfx/TemporaryD3D11.cpp
++++ b/DrvOpenXR/tmp_gfx/TemporaryD3D11.cpp
+@@ -6,19 +6,27 @@
+ 
+ #include "TemporaryD3D11.h"
+ 
+-static IDXGIAdapter1* d3d_get_adapter(const LUID& adapter_luid)
++#include "../../OpenOVR/Misc/rever_dxgi_factory.h"
++
++// Rever VR (Max Payne 1's OpenComposite, KB MP1-006): the factory comes from rever_dxgi::CreateFactory
++// (CreateDXGIFactory1, then CreateDXGIFactory, then CreateDXGIFactory2, each logged) instead of an unchecked
++// CreateDXGIFactory1, whose null factory crashed Max Payne 1 VR here (vrclient.dll+0xBB868). With none, *noFactory:
++// the device goes on the default adapter. The adapters are walked with DXGI 1.0's EnumAdapters, which every factory has.
++static IDXGIAdapter* d3d_get_adapter(const LUID& adapter_luid, bool* noFactory)
+ {
+ 	// Turn the LUID into a specific graphics device adapter
+-	IDXGIAdapter1* final_adapter = nullptr;
+-	IDXGIAdapter1* curr_adapter = nullptr;
+-	IDXGIFactory1* dxgi_factory;
+-	DXGI_ADAPTER_DESC1 adapter_desc;
++	IDXGIAdapter* final_adapter = nullptr;
++	IDXGIAdapter* curr_adapter = nullptr;
++	DXGI_ADAPTER_DESC adapter_desc;
+ 
+-	CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)(&dxgi_factory));
++	IDXGIFactory* dxgi_factory = rever_dxgi::CreateFactory("TemporaryD3D11");
++	*noFactory = dxgi_factory == nullptr;
++	if (!dxgi_factory)
++		return nullptr;
+ 
+ 	int curr = 0;
+-	while (dxgi_factory->EnumAdapters1(curr++, &curr_adapter) == S_OK) {
+-		curr_adapter->GetDesc1(&adapter_desc);
++	while (dxgi_factory->EnumAdapters(curr++, &curr_adapter) == S_OK) {
++		curr_adapter->GetDesc(&adapter_desc);
+ 
+ 		if (memcmp(&adapter_desc.AdapterLuid, &adapter_luid, sizeof(&adapter_luid)) == 0) {
+ 			final_adapter = curr_adapter;
+@@ -39,22 +47,30 @@
+ 	XrResult res = xr_ext->xrGetD3D11GraphicsRequirementsKHR(xr_instance, xr_system, &graphicsRequirements);
+ 	OOVR_FAILED_XR_ABORT(res);
+ 
+-	IDXGIAdapter1* adapter = d3d_get_adapter(graphicsRequirements.adapterLuid);
++	bool noFactory = false;
++	IDXGIAdapter* adapter = d3d_get_adapter(graphicsRequirements.adapterLuid, &noFactory);
+ 	D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_0 };
+ 
+ 	if (graphicsRequirements.minFeatureLevel > D3D_FEATURE_LEVEL_11_0)
+ 		featureLevels[0] = graphicsRequirements.minFeatureLevel;
+ 
+ 	// Such a horrid hack - of all the ugly things we do in OpenComposite, this has to be one of the worst.
+-	HRESULT createDeviceRes = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+-	    featureLevels, _countof(featureLevels),
++	// Rever VR (KB MP1-006): with no DXGI factory, the default adapter (a null adapter takes the hardware driver type).
++	HRESULT createDeviceRes = D3D11CreateDevice(adapter, noFactory ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN,
++	    nullptr, 0, featureLevels, _countof(featureLevels),
+ 	    D3D11_SDK_VERSION, &device, nullptr, nullptr);
+ 
++	if (noFactory) {
++		char text[256];
++		rever_dxgi::DescribeHr(createDeviceRes, text, sizeof(text));
++		OOVR_LOGF("Rever DXGI: [TemporaryD3D11] no DXGI factory: D3D11CreateDevice on the default adapter -> %s", text);
++	}
+ 	OOVR_FAILED_DX_ABORT(createDeviceRes);
+ 
+ 	d3dInfo = XrGraphicsBindingD3D11KHR{ XR_TYPE_GRAPHICS_BINDING_D3D11_KHR };
+ 	d3dInfo.device = device;
+-	adapter->Release();
++	if (adapter)
++		adapter->Release();
+ }
+ 
+ TemporaryD3D11::~TemporaryD3D11()

@@ -1,0 +1,483 @@
+Rever's OpenComposite for Max Payne 2 VR (KB MP2-003, 2026-12-07; GPL-3.0, as OpenComposite).
+On top of Max Payne 1's build (README_MP1.md: New Vegas' working tree + rever_opencomposite_mp1.patch +
+rever_opencomposite_mp1_defer.patch); built by build_opencomposite_mp2.cmd, README_MP2.md.
+- OCOVR/openvr_api.cpp: VR_GetVRInitErrorAsSymbol answers EVRInitError's symbols (OpenVR 2.15.6's table, static
+  strings) instead of aborting ("OpenComposite Error - info in log: Stub", the headset run of 2026-12-07 01:11: the mod
+  logs every start step's result with it); VR_GetVRInitErrorAsEnglishDescription(None) says "No Error (0)" as SteamVR;
+  VR_GetStringForHmdError (OpenVR 0.9's name) answers the description instead of aborting.
+- OpenOVR/Reimpl/BaseOverlay.cpp: IVROverlay::ComputeOverlayIntersection (the mod's world menu, its controller ray) and
+  GetOverlayTextureSize (asked after ShowOverlay) instead of aborting.
+- DrvOpenXR/XrBackend.cpp (KB MP2-006, 2026-12-07): the mod's 4x4 placeholder eyes (its menu, loading screens and
+  cutscenes on a world overlay) send no projection layer, only the overlays: Rever's runtime drew the overlay into the
+  4x4 projection image ("se ve la imagen muy amplificada" on the Quest 3). REVER_MP2_OC_TINY_EYES=0: as before.
+Everything else as Max Payne 1's build.
+diff --git a/OCOVR/openvr_api.cpp b/OCOVR/openvr_api.cpp
+index 1feb46f..0d645f4 100644
+--- a/OCOVR/openvr_api.cpp
++++ b/OCOVR/openvr_api.cpp
+@@ -151,16 +151,260 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_GetInitToken()
+ 	return current_init_token;
+ }
+ 
++// Rever VR (Max Payne 2 VR, KB MP2-003): its mod logs every OpenVR start step with VR_GetVRInitErrorAsSymbol and
++// VR_GetVRInitErrorAsEnglishDescription, even when the step worked (VR_STARTUP_DIAG), and the symbol was a stub that
++// aborted the game ("OpenComposite Error - info in log: Stub", 2026-12-07 01:11). Both now answer as SteamVR does, from
++// static strings (no allocation: the mod asks right after VR_Init, inside a DllMain).
++// EVRInitError's symbols, from OpenVR 2.15.6's header (openvr-2.15.6.h)
++struct ReverInitErrorSymbol {
++	int value;
++	const char* symbol;
++};
++static const ReverInitErrorSymbol rever_init_error_symbols[] = {
++	{ 0, "VRInitError_None" },
++	{ 1, "VRInitError_Unknown" },
++	{ 100, "VRInitError_Init_InstallationNotFound" },
++	{ 101, "VRInitError_Init_InstallationCorrupt" },
++	{ 102, "VRInitError_Init_VRClientDLLNotFound" },
++	{ 103, "VRInitError_Init_FileNotFound" },
++	{ 104, "VRInitError_Init_FactoryNotFound" },
++	{ 105, "VRInitError_Init_InterfaceNotFound" },
++	{ 106, "VRInitError_Init_InvalidInterface" },
++	{ 107, "VRInitError_Init_UserConfigDirectoryInvalid" },
++	{ 108, "VRInitError_Init_HmdNotFound" },
++	{ 109, "VRInitError_Init_NotInitialized" },
++	{ 110, "VRInitError_Init_PathRegistryNotFound" },
++	{ 111, "VRInitError_Init_NoConfigPath" },
++	{ 112, "VRInitError_Init_NoLogPath" },
++	{ 113, "VRInitError_Init_PathRegistryNotWritable" },
++	{ 114, "VRInitError_Init_AppInfoInitFailed" },
++	{ 115, "VRInitError_Init_Retry" },
++	{ 116, "VRInitError_Init_InitCanceledByUser" },
++	{ 117, "VRInitError_Init_AnotherAppLaunching" },
++	{ 118, "VRInitError_Init_SettingsInitFailed" },
++	{ 119, "VRInitError_Init_ShuttingDown" },
++	{ 120, "VRInitError_Init_TooManyObjects" },
++	{ 121, "VRInitError_Init_NoServerForBackgroundApp" },
++	{ 122, "VRInitError_Init_NotSupportedWithCompositor" },
++	{ 123, "VRInitError_Init_NotAvailableToUtilityApps" },
++	{ 124, "VRInitError_Init_Internal" },
++	{ 125, "VRInitError_Init_HmdDriverIdIsNone" },
++	{ 126, "VRInitError_Init_HmdNotFoundPresenceFailed" },
++	{ 127, "VRInitError_Init_VRMonitorNotFound" },
++	{ 128, "VRInitError_Init_VRMonitorStartupFailed" },
++	{ 129, "VRInitError_Init_LowPowerWatchdogNotSupported" },
++	{ 130, "VRInitError_Init_InvalidApplicationType" },
++	{ 131, "VRInitError_Init_NotAvailableToWatchdogApps" },
++	{ 132, "VRInitError_Init_WatchdogDisabledInSettings" },
++	{ 133, "VRInitError_Init_VRDashboardNotFound" },
++	{ 134, "VRInitError_Init_VRDashboardStartupFailed" },
++	{ 135, "VRInitError_Init_VRHomeNotFound" },
++	{ 136, "VRInitError_Init_VRHomeStartupFailed" },
++	{ 137, "VRInitError_Init_RebootingBusy" },
++	{ 138, "VRInitError_Init_FirmwareUpdateBusy" },
++	{ 139, "VRInitError_Init_FirmwareRecoveryBusy" },
++	{ 140, "VRInitError_Init_USBServiceBusy" },
++	{ 141, "VRInitError_Init_VRWebHelperStartupFailed" },
++	{ 142, "VRInitError_Init_TrackerManagerInitFailed" },
++	{ 143, "VRInitError_Init_AlreadyRunning" },
++	{ 144, "VRInitError_Init_FailedForVrMonitor" },
++	{ 145, "VRInitError_Init_PropertyManagerInitFailed" },
++	{ 146, "VRInitError_Init_WebServerFailed" },
++	{ 147, "VRInitError_Init_IllegalTypeTransition" },
++	{ 148, "VRInitError_Init_MismatchedRuntimes" },
++	{ 149, "VRInitError_Init_InvalidProcessId" },
++	{ 150, "VRInitError_Init_VRServiceStartupFailed" },
++	{ 151, "VRInitError_Init_PrismNeedsNewDrivers" },
++	{ 152, "VRInitError_Init_PrismStartupTimedOut" },
++	{ 153, "VRInitError_Init_CouldNotStartPrism" },
++	{ 154, "VRInitError_Init_PrismClientInitFailed" },
++	{ 155, "VRInitError_Init_PrismClientStartFailed" },
++	{ 156, "VRInitError_Init_PrismExitedUnexpectedly" },
++	{ 157, "VRInitError_Init_BadLuid" },
++	{ 158, "VRInitError_Init_NoServerForAppContainer" },
++	{ 159, "VRInitError_Init_DuplicateBootstrapper" },
++	{ 160, "VRInitError_Init_VRDashboardServicePending" },
++	{ 161, "VRInitError_Init_VRDashboardServiceTimeout" },
++	{ 162, "VRInitError_Init_VRDashboardServiceStopped" },
++	{ 163, "VRInitError_Init_VRDashboardAlreadyStarted" },
++	{ 164, "VRInitError_Init_VRDashboardCopyFailed" },
++	{ 165, "VRInitError_Init_VRDashboardTokenFailure" },
++	{ 166, "VRInitError_Init_VRDashboardEnvironmentFailure" },
++	{ 167, "VRInitError_Init_VRDashboardPathFailure" },
++	{ 168, "VRInitError_Init_InstallationTooOld" },
++	{ 169, "VRInitError_Init_ClientVersionAlreadyProvided" },
++	{ 200, "VRInitError_Driver_Failed" },
++	{ 201, "VRInitError_Driver_Unknown" },
++	{ 202, "VRInitError_Driver_HmdUnknown" },
++	{ 203, "VRInitError_Driver_NotLoaded" },
++	{ 204, "VRInitError_Driver_RuntimeOutOfDate" },
++	{ 205, "VRInitError_Driver_HmdInUse" },
++	{ 206, "VRInitError_Driver_NotCalibrated" },
++	{ 207, "VRInitError_Driver_CalibrationInvalid" },
++	{ 208, "VRInitError_Driver_HmdDisplayNotFound" },
++	{ 209, "VRInitError_Driver_TrackedDeviceInterfaceUnknown" },
++	{ 211, "VRInitError_Driver_HmdDriverIdOutOfBounds" },
++	{ 212, "VRInitError_Driver_HmdDisplayMirrored" },
++	{ 213, "VRInitError_Driver_HmdDisplayNotFoundLaptop" },
++	{ 214, "VRInitError_Driver_PeerDriverNotInstalled" },
++	{ 215, "VRInitError_Driver_WirelessHmdNotConnected" },
++	{ 300, "VRInitError_IPC_ServerInitFailed" },
++	{ 301, "VRInitError_IPC_ConnectFailed" },
++	{ 302, "VRInitError_IPC_SharedStateInitFailed" },
++	{ 303, "VRInitError_IPC_CompositorInitFailed" },
++	{ 304, "VRInitError_IPC_MutexInitFailed" },
++	{ 305, "VRInitError_IPC_Failed" },
++	{ 306, "VRInitError_IPC_CompositorConnectFailed" },
++	{ 307, "VRInitError_IPC_CompositorInvalidConnectResponse" },
++	{ 308, "VRInitError_IPC_ConnectFailedAfterMultipleAttempts" },
++	{ 309, "VRInitError_IPC_ConnectFailedAfterTargetExited" },
++	{ 310, "VRInitError_IPC_NamespaceUnavailable" },
++	{ 400, "VRInitError_Compositor_Failed" },
++	{ 401, "VRInitError_Compositor_D3D11HardwareRequired" },
++	{ 402, "VRInitError_Compositor_FirmwareRequiresUpdate" },
++	{ 403, "VRInitError_Compositor_OverlayInitFailed" },
++	{ 404, "VRInitError_Compositor_ScreenshotsInitFailed" },
++	{ 405, "VRInitError_Compositor_UnableToCreateDevice" },
++	{ 406, "VRInitError_Compositor_SharedStateIsNull" },
++	{ 407, "VRInitError_Compositor_NotificationManagerIsNull" },
++	{ 408, "VRInitError_Compositor_ResourceManagerClientIsNull" },
++	{ 409, "VRInitError_Compositor_MessageOverlaySharedStateInitFailure" },
++	{ 410, "VRInitError_Compositor_PropertiesInterfaceIsNull" },
++	{ 411, "VRInitError_Compositor_CreateFullscreenWindowFailed" },
++	{ 412, "VRInitError_Compositor_SettingsInterfaceIsNull" },
++	{ 413, "VRInitError_Compositor_FailedToShowWindow" },
++	{ 414, "VRInitError_Compositor_DistortInterfaceIsNull" },
++	{ 415, "VRInitError_Compositor_DisplayFrequencyFailure" },
++	{ 416, "VRInitError_Compositor_RendererInitializationFailed" },
++	{ 417, "VRInitError_Compositor_DXGIFactoryInterfaceIsNull" },
++	{ 418, "VRInitError_Compositor_DXGIFactoryCreateFailed" },
++	{ 419, "VRInitError_Compositor_DXGIFactoryQueryFailed" },
++	{ 420, "VRInitError_Compositor_InvalidAdapterDesktop" },
++	{ 421, "VRInitError_Compositor_InvalidHmdAttachment" },
++	{ 422, "VRInitError_Compositor_InvalidOutputDesktop" },
++	{ 423, "VRInitError_Compositor_InvalidDeviceProvided" },
++	{ 424, "VRInitError_Compositor_D3D11RendererInitializationFailed" },
++	{ 425, "VRInitError_Compositor_FailedToFindDisplayMode" },
++	{ 426, "VRInitError_Compositor_FailedToCreateSwapChain" },
++	{ 427, "VRInitError_Compositor_FailedToGetBackBuffer" },
++	{ 428, "VRInitError_Compositor_FailedToCreateRenderTarget" },
++	{ 429, "VRInitError_Compositor_FailedToCreateDXGI2SwapChain" },
++	{ 430, "VRInitError_Compositor_FailedtoGetDXGI2BackBuffer" },
++	{ 431, "VRInitError_Compositor_FailedToCreateDXGI2RenderTarget" },
++	{ 432, "VRInitError_Compositor_FailedToGetDXGIDeviceInterface" },
++	{ 433, "VRInitError_Compositor_SelectDisplayMode" },
++	{ 434, "VRInitError_Compositor_FailedToCreateNvAPIRenderTargets" },
++	{ 435, "VRInitError_Compositor_NvAPISetDisplayMode" },
++	{ 436, "VRInitError_Compositor_FailedToCreateDirectModeDisplay" },
++	{ 437, "VRInitError_Compositor_InvalidHmdPropertyContainer" },
++	{ 438, "VRInitError_Compositor_UpdateDisplayFrequency" },
++	{ 439, "VRInitError_Compositor_CreateRasterizerState" },
++	{ 440, "VRInitError_Compositor_CreateWireframeRasterizerState" },
++	{ 441, "VRInitError_Compositor_CreateSamplerState" },
++	{ 442, "VRInitError_Compositor_CreateClampToBorderSamplerState" },
++	{ 443, "VRInitError_Compositor_CreateAnisoSamplerState" },
++	{ 444, "VRInitError_Compositor_CreateOverlaySamplerState" },
++	{ 445, "VRInitError_Compositor_CreatePanoramaSamplerState" },
++	{ 446, "VRInitError_Compositor_CreateFontSamplerState" },
++	{ 447, "VRInitError_Compositor_CreateNoBlendState" },
++	{ 448, "VRInitError_Compositor_CreateBlendState" },
++	{ 449, "VRInitError_Compositor_CreateAlphaBlendState" },
++	{ 450, "VRInitError_Compositor_CreateBlendStateMaskR" },
++	{ 451, "VRInitError_Compositor_CreateBlendStateMaskG" },
++	{ 452, "VRInitError_Compositor_CreateBlendStateMaskB" },
++	{ 453, "VRInitError_Compositor_CreateDepthStencilState" },
++	{ 454, "VRInitError_Compositor_CreateDepthStencilStateNoWrite" },
++	{ 455, "VRInitError_Compositor_CreateDepthStencilStateNoDepth" },
++	{ 456, "VRInitError_Compositor_CreateFlushTexture" },
++	{ 457, "VRInitError_Compositor_CreateDistortionSurfaces" },
++	{ 458, "VRInitError_Compositor_CreateConstantBuffer" },
++	{ 459, "VRInitError_Compositor_CreateHmdPoseConstantBuffer" },
++	{ 460, "VRInitError_Compositor_CreateHmdPoseStagingConstantBuffer" },
++	{ 461, "VRInitError_Compositor_CreateSharedFrameInfoConstantBuffer" },
++	{ 462, "VRInitError_Compositor_CreateOverlayConstantBuffer" },
++	{ 463, "VRInitError_Compositor_CreateSceneTextureIndexConstantBuffer" },
++	{ 464, "VRInitError_Compositor_CreateReadableSceneTextureIndexConstantBuffer" },
++	{ 465, "VRInitError_Compositor_CreateLayerGraphicsTextureIndexConstantBuffer" },
++	{ 466, "VRInitError_Compositor_CreateLayerComputeTextureIndexConstantBuffer" },
++	{ 467, "VRInitError_Compositor_CreateLayerComputeSceneTextureIndexConstantBuffer" },
++	{ 468, "VRInitError_Compositor_CreateComputeHmdPoseConstantBuffer" },
++	{ 469, "VRInitError_Compositor_CreateGeomConstantBuffer" },
++	{ 470, "VRInitError_Compositor_CreatePanelMaskConstantBuffer" },
++	{ 471, "VRInitError_Compositor_CreatePixelSimUBO" },
++	{ 472, "VRInitError_Compositor_CreateMSAARenderTextures" },
++	{ 473, "VRInitError_Compositor_CreateResolveRenderTextures" },
++	{ 474, "VRInitError_Compositor_CreateComputeResolveRenderTextures" },
++	{ 475, "VRInitError_Compositor_CreateDriverDirectModeResolveTextures" },
++	{ 476, "VRInitError_Compositor_OpenDriverDirectModeResolveTextures" },
++	{ 477, "VRInitError_Compositor_CreateFallbackSyncTexture" },
++	{ 478, "VRInitError_Compositor_ShareFallbackSyncTexture" },
++	{ 479, "VRInitError_Compositor_CreateOverlayIndexBuffer" },
++	{ 480, "VRInitError_Compositor_CreateOverlayVertexBuffer" },
++	{ 481, "VRInitError_Compositor_CreateTextVertexBuffer" },
++	{ 482, "VRInitError_Compositor_CreateTextIndexBuffer" },
++	{ 483, "VRInitError_Compositor_CreateMirrorTextures" },
++	{ 484, "VRInitError_Compositor_CreateLastFrameRenderTexture" },
++	{ 485, "VRInitError_Compositor_CreateMirrorOverlay" },
++	{ 486, "VRInitError_Compositor_FailedToCreateVirtualDisplayBackbuffer" },
++	{ 487, "VRInitError_Compositor_DisplayModeNotSupported" },
++	{ 488, "VRInitError_Compositor_CreateOverlayInvalidCall" },
++	{ 489, "VRInitError_Compositor_CreateOverlayAlreadyInitialized" },
++	{ 490, "VRInitError_Compositor_FailedToCreateMailbox" },
++	{ 491, "VRInitError_Compositor_WindowInterfaceIsNull" },
++	{ 492, "VRInitError_Compositor_SystemLayerCreateInstance" },
++	{ 493, "VRInitError_Compositor_SystemLayerCreateSession" },
++	{ 494, "VRInitError_Compositor_CreateInverseDistortUVs" },
++	{ 495, "VRInitError_Compositor_CreateBackbufferDepth" },
++	{ 496, "VRInitError_Compositor_CannotDRMLeaseDisplay" },
++	{ 497, "VRInitError_Compositor_CannotConnectToDisplayServer" },
++	{ 498, "VRInitError_Compositor_GnomeNoDRMLeasing" },
++	{ 499, "VRInitError_Compositor_FailedToInitializeEncoder" },
++	{ 500, "VRInitError_Compositor_CreateBlurTexture" },
++	{ 1000, "VRInitError_VendorSpecific_UnableToConnectToOculusRuntime" },
++	{ 1001, "VRInitError_VendorSpecific_WindowsNotInDevMode" },
++	{ 1002, "VRInitError_VendorSpecific_OculusLinkNotEnabled" },
++	{ 1101, "VRInitError_VendorSpecific_HmdFound_CantOpenDevice" },
++	{ 1102, "VRInitError_VendorSpecific_HmdFound_UnableToRequestConfigStart" },
++	{ 1103, "VRInitError_VendorSpecific_HmdFound_NoStoredConfig" },
++	{ 1104, "VRInitError_VendorSpecific_HmdFound_ConfigTooBig" },
++	{ 1105, "VRInitError_VendorSpecific_HmdFound_ConfigTooSmall" },
++	{ 1106, "VRInitError_VendorSpecific_HmdFound_UnableToInitZLib" },
++	{ 1107, "VRInitError_VendorSpecific_HmdFound_CantReadFirmwareVersion" },
++	{ 1108, "VRInitError_VendorSpecific_HmdFound_UnableToSendUserDataStart" },
++	{ 1109, "VRInitError_VendorSpecific_HmdFound_UnableToGetUserDataStart" },
++	{ 1110, "VRInitError_VendorSpecific_HmdFound_UnableToGetUserDataNext" },
++	{ 1111, "VRInitError_VendorSpecific_HmdFound_UserDataAddressRange" },
++	{ 1112, "VRInitError_VendorSpecific_HmdFound_UserDataError" },
++	{ 1113, "VRInitError_VendorSpecific_HmdFound_ConfigFailedSanityCheck" },
++	{ 1114, "VRInitError_VendorSpecific_OculusRuntimeBadInstall" },
++	{ 1115, "VRInitError_VendorSpecific_HmdFound_UnexpectedConfiguration_1" },
++	{ 1150, "VRInitError_VendorSpecific_Oasis_UnlockRequired" },
++	{ 1200, "VRInitError_VendorSpecific_VRLink_OutdatedDriverMESA" },
++	{ 1201, "VRInitError_VendorSpecific_VRLink_OutdatedDriverNVIDIA" },
++	{ 1202, "VRInitError_VendorSpecific_VRLink_NoVideoSupport" },
++	{ 2000, "VRInitError_Steam_SteamInstallationNotFound" },
++};
++
++VR_INTERFACE const char* VR_CALLTYPE VR_GetVRInitErrorAsSymbol(EVRInitError error)
++{
++	for (const ReverInitErrorSymbol& entry : rever_init_error_symbols) {
++		if (entry.value == (int)error)
++			return entry.symbol;
++	}
++	return "VRInitError_Unknown_Value"; // a value newer than OpenVR 2.15.6: never an abort
++}
++
+ VR_INTERFACE char* VR_GetStringForHmdError(int err)
+ {
+-	OOVR_ABORT("Stub");
++	// Rever VR: the oldest name of VR_GetVRInitErrorAsEnglishDescription (OpenVR 0.9), was a stub that aborted
++	return const_cast<char*>(VR_GetVRInitErrorAsEnglishDescription((EVRInitError)err));
+ }
+ 
+ VR_INTERFACE const char* VR_CALLTYPE VR_GetVRInitErrorAsEnglishDescription(EVRInitError error)
+ {
+ 	switch (error) {
+ 	case VRInitError_None:
+-		return "None";
++		return "No Error (0)"; // Rever VR: SteamVR's text (was "None")
+ 
+ 		// Copied over from SteamVR, so these won't cause issues by not matching their SteamVR equivilents:
+ 		// clang-format off
+@@ -219,11 +463,6 @@ VR_INTERFACE const char* VR_CALLTYPE VR_GetVRInitErrorAsEnglishDescription(EVRIn
+ 	OOVR_ABORT(("Init desc: Unknown value " + to_string(error)).c_str());
+ }
+ 
+-VR_INTERFACE const char* VR_CALLTYPE VR_GetVRInitErrorAsSymbol(EVRInitError error)
+-{
+-	OOVR_ABORT("Stub");
+-}
+-
+ VR_INTERFACE uint32_t VR_CALLTYPE VR_InitInternal(EVRInitError* peError, EVRApplicationType eApplicationType)
+ {
+ 	return VR_InitInternal2(peError, eApplicationType, NULL);
+diff --git a/OpenOVR/Reimpl/BaseOverlay.cpp b/OpenOVR/Reimpl/BaseOverlay.cpp
+index 010e9ed..3581e09 100644
+--- a/OpenOVR/Reimpl/BaseOverlay.cpp
++++ b/OpenOVR/Reimpl/BaseOverlay.cpp
+@@ -801,7 +801,98 @@ EVROverlayError BaseOverlay::SetOverlayMouseScale(VROverlayHandle_t ulOverlayHan
+ }
+ bool BaseOverlay::ComputeOverlayIntersection(VROverlayHandle_t ulOverlayHandle, const OOVR_VROverlayIntersectionParams_t* pParams, OOVR_VROverlayIntersectionResults_t* pResults)
+ {
+-	STUBBED();
++	// Rever VR (Max Payne 2 VR's world menu and its controller ray, KB MP2-003; was a stub that aborted the game): the ray
++	// against the overlay's quad as _BuildLayers draws it (its transform, its width, the image's aspect, the texel aspect),
++	// in the space the game's poses come in - the ray is the game's own controller pose and an absolute transform is taken
++	// in that space whatever origin it names, as _BuildLayers does. UVs as SteamVR's mouse: u from the left edge, v from
++	// the bottom edge, 0..1 across the quad; no hit outside it or behind the ray.
++	USEHB();
++	if (!pParams || !pResults)
++		return false;
++	static bool reverLogged = false;
++	if (!reverLogged) {
++		reverLogged = true;
++		OOVR_LOGF("Rever MP2: ComputeOverlayIntersection on overlay '%s' (the ray against its quad)", overlay->key.c_str());
++	}
++
++	// transform[row][column] holds OpenVR's rows (S2O_om44), as in _BuildLayers
++	MfMatrix4f transform = overlay->overlayTransform;
++	if (overlay->transformType == VROverlayTransform_TrackedDeviceRelative
++	    && overlay->transformData.deviceRelative.device == k_unTrackedDeviceIndex_Hmd) {
++		// on the headset (drawn in the view space): the headset's pose now times the offset
++		if (!xr_gbl)
++			return false;
++		const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++		XrSpaceLocation head{ XR_TYPE_SPACE_LOCATION };
++		XrSpace space = xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace);
++		if (!XR_SUCCEEDED(xrLocateSpace(xr_gbl->viewSpace, space, xr_gbl->GetBestTime(), &head)) || (head.locationFlags & valid) != valid)
++			return false;
++		MfMatrix4f offset;
++		S2O_om44(overlay->transformData.deviceRelative.offset, offset);
++		glm::mat3 headRotation = glm::mat3_cast(X2G_quat(head.pose.orientation)); // glm: [column][row]
++		glm::vec3 headPosition = X2G_v3f(head.pose.position);
++		for (int row = 0; row < 3; row++) {
++			for (int column = 0; column < 3; column++) {
++				float value = 0.0f;
++				for (int k = 0; k < 3; k++)
++					value += headRotation[k][row] * offset[k][column];
++				transform[row][column] = value;
++			}
++			float position = headPosition[row];
++			for (int k = 0; k < 3; k++)
++				position += headRotation[k][row] * offset[k][3];
++			transform[row][3] = position;
++		}
++	}
++	glm::vec3 axes[3];
++	float scales[3];
++	for (int column = 0; column < 3; column++) {
++		axes[column] = glm::vec3(transform[0][column], transform[1][column], transform[2][column]);
++		scales[column] = glm::length(axes[column]);
++		if (scales[column] > 0.0001f)
++			axes[column] /= scales[column];
++	}
++	const glm::vec3 centre(transform[0][3], transform[1][3], transform[2][3]);
++
++	// the quad's size as _BuildLayers draws it; before any image, the mouse scale's aspect
++	float aspect = 1.0f;
++	const XrRect2Di& rect = overlay->layerQuad.subImage.imageRect;
++	if ((overlay->reverRaw || overlay->reverRawPending) && overlay->reverRawHeight > 0)
++		aspect = (float)overlay->reverRawWidth / (float)overlay->reverRawHeight;
++	else if (rect.extent.height > 0)
++		aspect = (float)rect.extent.width / (float)rect.extent.height;
++	else if (overlay->mouseScale.v[1] > 0.0f)
++		aspect = overlay->mouseScale.v[0] / overlay->mouseScale.v[1];
++	const float width = overlay->widthMeters * scales[0];
++	float height = overlay->widthMeters * scales[1] / aspect;
++	if (overlay->texelAspect > 0.0f)
++		height /= overlay->texelAspect;
++	if (!(width > 0.0f) || !(height > 0.0f))
++		return false;
++
++	const glm::vec3 source(pParams->vSource.v[0], pParams->vSource.v[1], pParams->vSource.v[2]);
++	glm::vec3 direction(pParams->vDirection.v[0], pParams->vDirection.v[1], pParams->vDirection.v[2]);
++	if (!(glm::length(direction) > 1e-6f))
++		return false;
++	direction = glm::normalize(direction);
++	const glm::vec3 normal = axes[2];
++	const float facing = glm::dot(normal, direction);
++	if (!(std::fabs(facing) > 1e-6f))
++		return false;
++	const float distance = glm::dot(centre - source, normal) / facing;
++	if (!(distance >= 0.0f))
++		return false;
++	const glm::vec3 point = source + direction * distance;
++	const glm::vec3 local = point - centre;
++	const float u = glm::dot(local, axes[0]) / width + 0.5f;
++	const float v = glm::dot(local, axes[1]) / height + 0.5f;
++	if (!(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f))
++		return false;
++	pResults->vPoint = { point.x, point.y, point.z };
++	pResults->vNormal = { normal.x, normal.y, normal.z };
++	pResults->vUVs = { u, v };
++	pResults->fDistance = distance;
++	return true;
+ }
+ bool BaseOverlay::HandleControllerOverlayInteractionAsMouse(VROverlayHandle_t ulOverlayHandle, TrackedDeviceIndex_t unControllerDeviceIndex)
+ {
+@@ -943,7 +1034,24 @@ EVROverlayError BaseOverlay::ReleaseNativeOverlayHandle(VROverlayHandle_t ulOver
+ }
+ EVROverlayError BaseOverlay::GetOverlayTextureSize(VROverlayHandle_t ulOverlayHandle, uint32_t* pWidth, uint32_t* pHeight)
+ {
+-	STUBBED();
++	// Rever VR (Max Payne 2 VR asks it after ShowOverlay, KB MP2-003; was a stub that aborted the game): the size of the
++	// image the overlay shows - the raw image's, or the region its compositor took from the game's texture (what
++	// _BuildLayers draws); VROverlayError_InvalidTexture, sizes 0, before it has one.
++	USEH();
++	uint32_t width = 0, height = 0;
++	if (overlay->reverRaw || overlay->reverRawPending) {
++		width = overlay->reverRawWidth;
++		height = overlay->reverRawHeight;
++	} else if (overlay->texture.handle && overlay->layerQuad.subImage.imageRect.extent.width > 0
++	    && overlay->layerQuad.subImage.imageRect.extent.height > 0) {
++		width = (uint32_t)overlay->layerQuad.subImage.imageRect.extent.width;
++		height = (uint32_t)overlay->layerQuad.subImage.imageRect.extent.height;
++	}
++	if (pWidth)
++		*pWidth = width;
++	if (pHeight)
++		*pHeight = height;
++	return width && height ? VROverlayError_None : VROverlayError_InvalidTexture;
+ }
+ EVROverlayError BaseOverlay::CreateDashboardOverlay(const char* pchOverlayKey, const char* pchOverlayFriendlyName, VROverlayHandle_t* pMainHandle, VROverlayHandle_t* pThumbnailHandle)
+ {
+diff --git a/DrvOpenXR/XrBackend.cpp b/DrvOpenXR/XrBackend.cpp
+index 422f1fc..09b4e73 100644
+--- a/DrvOpenXR/XrBackend.cpp
++++ b/DrvOpenXR/XrBackend.cpp
+@@ -521,6 +521,46 @@ static void ReverNoteEyeBounds(vr::EVREye eye, const vr::VRTextureBounds_t* boun
+ 	    reverEyeBoundsEmpty[index] ? " (no scene)" : "");
+ }
+ 
++// Rever VR (Max Payne 2, KB MP2-006, 2026-12-07): Max Payne 2 VR submits 4x4 eye textures while its menu, loading
++// screens and cutscenes show on a world overlay (its log: "World-menu plane texture 1920x1080"). SteamVR draws that
++// overlay at the display's resolution; Rever's runtime draws an overlay into the projection's own image, so a 4x4 one
++// left the menu a few pixels wide, stretched over the whole eye: "se ve la imagen muy amplificada" on the Quest 3 (the
++// Steam Frame's gaze render scaled the 4x4 eyes up first, which hid it). Both eyes this small: no projection layer, the
++// overlays alone over the runtime's own black eyes, as the "no scene" eyes above. REVER_MP2_OC_TINY_EYES=0 (Rever's
++// session environment): the projection as before.
++static const int32_t REVER_MP2_TINY_EYE = 16;
++
++static bool ReverMp2TinyEyes(const XrCompositionLayerProjectionView* views)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		enabled = 1;
++#ifdef _WIN32
++		char value[8] = {};
++		const DWORD length = GetEnvironmentVariableA("REVER_MP2_OC_TINY_EYES", value, (DWORD)sizeof(value));
++		if (length == 1 && value[0] == '0')
++			enabled = 0;
++#endif
++		OOVR_LOGF("Rever MP2: eyes of %dx%d or less %s", REVER_MP2_TINY_EYE, REVER_MP2_TINY_EYE,
++		    enabled ? "send no projection, only the overlays (KB MP2-006)" : "go as they come (REVER_MP2_OC_TINY_EYES=0)");
++	}
++	if (!enabled)
++		return false;
++	for (int eye = 0; eye < 2; ++eye) {
++		const XrExtent2Di& extent = views[eye].subImage.imageRect.extent;
++		if (extent.width > REVER_MP2_TINY_EYE || extent.height > REVER_MP2_TINY_EYE)
++			return false;
++	}
++	static int logged = 0;
++	if (logged < 20) {
++		++logged;
++		OOVR_LOGF("Rever MP2: the game's eyes are %dx%d / %dx%d placeholders: no projection layer, the overlays alone",
++		    views[0].subImage.imageRect.extent.width, views[0].subImage.imageRect.extent.height,
++		    views[1].subImage.imageRect.extent.width, views[1].subImage.imageRect.extent.height);
++	}
++	return true;
++}
++
+ void XrBackend::StoreEyeTexture(
+     vr::EVREye eye,
+     const vr::Texture_t* texture,
+@@ -612,6 +652,9 @@ void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
+ 		// XR_ERROR_SWAPCHAIN_RECT_INVALID and the whole frame was refused (2026-10-08)
+ 		if (reverEyeBoundsEmpty[0] || reverEyeBoundsEmpty[1])
+ 			app_layer = nullptr;
++		// Rever VR (Max Payne 2, KB MP2-006): the 4x4 placeholder eyes of its menu: the overlays alone
++		if (app_layer && ReverMp2TinyEyes(projectionViews))
++			app_layer = nullptr;
+ 		submittedEyeTextures = false;
+ 	}
+ 

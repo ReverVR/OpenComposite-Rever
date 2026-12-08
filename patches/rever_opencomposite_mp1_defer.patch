@@ -1,0 +1,1080 @@
+Rever VR - Max Payne 1's OpenComposite (2026-12-03, KB MP1-007, native/opencomposite_rever/README_MP1.md). GPL-3.0.
+Applied after rever_opencomposite_mp1.patch (build_opencomposite_mp1.cmd, step 4). When VR_Init runs under the loader
+lock (inside a DllMain, where DXGI refuses factories and devices), neither the temporary graphics nor the first session
+are made there: the first OpenVR call outside the loader lock makes them (rever_mp1::SessionReady, once, under a
+mutex). Calls made under the loader lock meanwhile are answered without a session; the views the game reads there are
+pinned (rever_mp1_views.txt or defaults) and each eye is submitted with the view it was drawn with. Without the loader
+lock at VR_Init, or with REVER_MP1_OC_DEFER=0, OpenComposite runs as before.
+
+diff --git a/DrvOpenXR/DrvOpenXR.cpp b/DrvOpenXR/DrvOpenXR.cpp
+index 17ed004..4507417 100644
+--- a/DrvOpenXR/DrvOpenXR.cpp
++++ b/DrvOpenXR/DrvOpenXR.cpp
+@@ -8,16 +8,26 @@
+ #include "../OpenOVR/Misc/android_api.h"
+ #include "../OpenOVR/Misc/xr_ext.h"
+ #include "../OpenOVR/Reimpl/BaseInput.h"
++#include "../OpenOVR/Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ #include "../RuntimeExtensions/XR_MNDX_xdev_space.h"
+ #include "XrBackend.h"
+ #include "XrGenericTracker.h"
+ #include "generated/static_bases.gen.h"
+ #include "json/json.h"
+ 
++#ifdef _WIN32
++#include "../OpenOVR/Misc/rever_dxgi_factory.h" // rever_dxgi::LoaderLockHeld (KB MP1-006)
++#endif
++
++#include <atomic>
+ #include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <memory>
++#include <mutex>
+ #include <set>
+ #include <string>
+ #include <thread>
+@@ -159,6 +169,411 @@ void DrvOpenXR::ReverApplySessionEnvironment()
+ #endif
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// Rever VR (Max Payne 1's OpenComposite, 2026-12-03, KB MP1-007): VR_Init under the loader lock. The temporary graphics
++// and the first session wait for the first OpenVR call outside it; the whole story in ../OpenOVR/Misc/rever_mp1_defer.h
++#ifdef _WIN32
++namespace {
++
++// Waiting from VR_Init under the loader lock until the session exists; ever: this process deferred it at VR_Init
++std::atomic<bool> reverMp1Deferred{ false };
++std::atomic<bool> reverMp1Ever{ false };
++// One maker at a time; the thread making it passes its own calls through (OnSessionCreated, BindInputsForSession)
++std::mutex reverMp1Mutex;
++thread_local bool reverMp1Creating = false;
++std::chrono::steady_clock::time_point reverMp1Since;
++
++// The views the game read before the session existed, pinned for the whole process
++struct ReverMp1Views {
++	XrFovf fov[2];
++	XrPosef eye[2];
++};
++std::mutex reverMp1ViewMutex;
++std::atomic<bool> reverMp1Pinned{ false };
++ReverMp1Views reverMp1PinnedViews{};
++const char* reverMp1PinnedFrom = "";
++bool reverMp1PinnedFromFile = false;
++// The runtime's system and the eyes' recommended sizes: another runtime or headset, another key
++std::string reverMp1Key;
++std::atomic<bool> reverMp1Noted{ false };
++
++long long ReverMp1Ms(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to)
++{
++	return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
++}
++
++// One line per caller and message, the first 64: the log tells which OpenVR calls came under the loader lock
++void ReverMp1Once(const char* what, const char* where)
++{
++	static std::mutex mutex;
++	static std::set<std::string> seen;
++	std::lock_guard<std::mutex> lock(mutex);
++	if (seen.size() >= 64 || !seen.insert(std::string(what) + "|" + where).second)
++		return;
++	OOVR_LOGF("Rever MP1: %s: %s", where, what);
++}
++
++// The session exists or never waited: true. Waiting: made now outside the loader lock (true); under it, false
++bool ReverMp1Ready(const char* where, const char* underLock)
++{
++	if (!reverMp1Deferred.load(std::memory_order_acquire) || reverMp1Creating)
++		return true;
++	if (rever_dxgi::LoaderLockHeld()) {
++		ReverMp1Once(underLock, where);
++		return false;
++	}
++	std::lock_guard<std::mutex> lock(reverMp1Mutex);
++	if (!reverMp1Deferred.load(std::memory_order_acquire))
++		return true; // another thread made it meanwhile
++	if (!currentBackend) {
++		OOVR_LOGF("Rever MP1: %s: no backend any more (OpenVR shut down): no session", where);
++		return false;
++	}
++	const auto start = std::chrono::steady_clock::now();
++	OOVR_LOGF("Rever MP1: the deferred session is made now, at %s (thread %lu, outside the loader lock, %lld ms after VR_Init)",
++	    where, (unsigned long)GetCurrentThreadId(), ReverMp1Ms(reverMp1Since, start));
++	struct Creating {
++		Creating() { reverMp1Creating = true; }
++		~Creating() { reverMp1Creating = false; }
++	} creating;
++	// What VR_Init does when it is not under the loader lock: the temporary graphics, then the session on them
++	currentBackend->ReverMp1CreateTemporaryGraphics();
++	DrvOpenXR::SetupSession();
++	reverMp1Deferred.store(false, std::memory_order_release);
++	OOVR_LOGF("Rever MP1: session created at %s in %lld ms (on the temporary graphics; the game's first Submit moves it to "
++	          "the game's own device, as always)",
++	    where, ReverMp1Ms(start, std::chrono::steady_clock::now()));
++	return true;
++}
++
++std::string ReverMp1ViewsPath()
++{
++	char base[MAX_PATH] = "";
++	const DWORD length = GetEnvironmentVariableA("LOCALAPPDATA", base, (DWORD)sizeof(base));
++	if (length == 0 || length >= sizeof(base))
++		return {};
++	return std::string(base) + "\\OpenComposite\\rever_mp1_views.txt";
++}
++
++std::string ReverMp1ViewsKey()
++{
++	XrSystemProperties properties{ XR_TYPE_SYSTEM_PROPERTIES };
++	const bool named = XR_SUCCEEDED(xrGetSystemProperties(xr_instance, xr_system, &properties));
++	char key[XR_MAX_SYSTEM_NAME_SIZE + 64];
++	snprintf(key, sizeof(key), "%s|%ux%u|%ux%u", named ? properties.systemName : "?",
++	    (unsigned)xr_main_view(XruEyeLeft).recommendedImageRectWidth, (unsigned)xr_main_view(XruEyeLeft).recommendedImageRectHeight,
++	    (unsigned)xr_main_view(XruEyeRight).recommendedImageRectWidth, (unsigned)xr_main_view(XruEyeRight).recommendedImageRectHeight);
++	for (char* c = key; *c; ++c) {
++		if (*c == '\r' || *c == '\n')
++			*c = ' ';
++	}
++	return key;
++}
++
++bool ReverMp1Usable(const ReverMp1Views& views)
++{
++	for (int eye = 0; eye < 2; eye++) {
++		const XrFovf& f = views.fov[eye];
++		const XrQuaternionf& q = views.eye[eye].orientation;
++		const XrVector3f& p = views.eye[eye].position;
++		const float all[] = { f.angleLeft, f.angleRight, f.angleUp, f.angleDown, q.x, q.y, q.z, q.w, p.x, p.y, p.z };
++		for (float value : all) {
++			if (!std::isfinite(value))
++				return false;
++		}
++		if (!(f.angleLeft > -1.55f && f.angleLeft < f.angleRight && f.angleRight < 1.55f))
++			return false;
++		if (!(f.angleDown > -1.55f && f.angleDown < f.angleUp && f.angleUp < 1.55f))
++			return false;
++		const float norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
++		if (norm < 0.98f || norm > 1.02f || std::fabs(p.x) > 0.25f || std::fabs(p.y) > 0.25f || std::fabs(p.z) > 0.25f)
++			return false;
++	}
++	return true;
++}
++
++// No views saved yet: a wide field of view (the runtime crops or extends each eye to its own one, so the picture keeps
++// its geometry) and 64 mm between the eyes
++ReverMp1Views ReverMp1Defaults()
++{
++	ReverMp1Views views{};
++	for (int eye = 0; eye < 2; eye++) {
++		views.fov[eye] = XrFovf{ -0.96f, 0.96f, 0.96f, -0.96f };
++		views.eye[eye].orientation = XrQuaternionf{ 0.0f, 0.0f, 0.0f, 1.0f };
++		views.eye[eye].position = XrVector3f{ eye == 0 ? -0.032f : 0.032f, 0.0f, 0.0f };
++	}
++	return views;
++}
++
++// The views of this game's last session with the same key; false with the reason
++bool ReverMp1Load(ReverMp1Views& out, std::string& why)
++{
++	const std::string path = ReverMp1ViewsPath();
++	FILE* file = path.empty() ? nullptr : fopen(path.c_str(), "r");
++	if (!file) {
++		why = "no saved views yet (" + (path.empty() ? std::string("LOCALAPPDATA not set") : path) + ")";
++		return false;
++	}
++	ReverMp1Views views{};
++	bool header = false, sameKey = false, eyes[2] = { false, false };
++	char line[512];
++	while (fgets(line, sizeof(line), file)) {
++		line[strcspn(line, "\r\n")] = '\0';
++		if (strcmp(line, "Rever MP1 views 1") == 0) {
++			header = true;
++		} else if (strncmp(line, "key=", 4) == 0) {
++			sameKey = reverMp1Key == line + 4;
++		} else if (strncmp(line, "eye", 3) == 0 && (line[3] == '0' || line[3] == '1') && line[4] == '=') {
++			const int eye = line[3] - '0';
++			XrFovf& f = views.fov[eye];
++			XrPosef& p = views.eye[eye];
++			eyes[eye] = sscanf(line + 5, "%f %f %f %f %f %f %f %f %f %f %f", &f.angleLeft, &f.angleRight, &f.angleUp,
++			                &f.angleDown, &p.orientation.x, &p.orientation.y, &p.orientation.z, &p.orientation.w,
++			                &p.position.x, &p.position.y, &p.position.z)
++			    == 11;
++		}
++	}
++	fclose(file);
++	if (!header || !eyes[0] || !eyes[1]) {
++		why = path + " not readable";
++		return false;
++	}
++	if (!sameKey) {
++		why = path + " is of another runtime or headset";
++		return false;
++	}
++	if (!ReverMp1Usable(views)) {
++		why = path + " holds values out of range";
++		return false;
++	}
++	out = views;
++	return true;
++}
++
++void ReverMp1Save(const XrView* views)
++{
++	const std::string path = ReverMp1ViewsPath();
++	if (path.empty())
++		return;
++	CreateDirectoryA(path.substr(0, path.find_last_of('\\')).c_str(), nullptr); // OpenComposite's folder (its logs are there)
++	const std::string staged = path + ".tmp";
++	FILE* file = fopen(staged.c_str(), "w");
++	if (!file) {
++		OOVR_LOGF("Rever MP1: could not write %s: the next start answers from the defaults", staged.c_str());
++		return;
++	}
++	fprintf(file, "Rever MP1 views 1\nkey=%s\n", reverMp1Key.c_str());
++	for (int eye = 0; eye < 2; eye++) {
++		const XrFovf& f = views[eye].fov;
++		const XrPosef& p = views[eye].pose;
++		fprintf(file, "eye%d=%.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f\n", eye, f.angleLeft, f.angleRight,
++		    f.angleUp, f.angleDown, p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w, p.position.x,
++		    p.position.y, p.position.z);
++	}
++	if (fclose(file) == 0 && MoveFileExA(staged.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
++		OOVR_LOGF("Rever MP1: the real views saved to %s for the next start", path.c_str());
++	else
++		OOVR_LOGF("Rever MP1: could not save %s (error %lu)", path.c_str(), (unsigned long)GetLastError());
++}
++
++// The largest difference between two fields of view, in radians
++float ReverMp1FovGap(const XrFovf& a, const XrFovf& b)
++{
++	const float gaps[] = { std::fabs(a.angleLeft - b.angleLeft), std::fabs(a.angleRight - b.angleRight),
++		std::fabs(a.angleUp - b.angleUp), std::fabs(a.angleDown - b.angleDown) };
++	float gap = 0.0f;
++	for (float value : gaps)
++		gap = value > gap ? value : gap;
++	return gap;
++}
++
++// How far apart two eye poses are, in millimetres
++float ReverMp1PoseGapMm(const XrPosef& a, const XrPosef& b)
++{
++	const float x = a.position.x - b.position.x, y = a.position.y - b.position.y, z = a.position.z - b.position.z;
++	return std::sqrt(x * x + y * y + z * z) * 1000.0f;
++}
++
++// How differently two eye poses turn: 1 - |dot| of their orientations (0: the same; 1e-6 is about 0.16 degrees)
++float ReverMp1TurnGap(const XrPosef& a, const XrPosef& b)
++{
++	const float dot = a.orientation.x * b.orientation.x + a.orientation.y * b.orientation.y
++	    + a.orientation.z * b.orientation.z + a.orientation.w * b.orientation.w;
++	return 1.0f - std::fabs(dot);
++}
++
++void ReverMp1LogViews(const char* what, const XrFovf fov[2], const XrPosef eye[2])
++{
++	OOVR_LOGF("Rever MP1: %s: fov L[%.4f %.4f %.4f %.4f] R[%.4f %.4f %.4f %.4f] rad (left right up down), eyes in the head "
++	          "L[%.4f %.4f %.4f] R[%.4f %.4f %.4f] m",
++	    what, fov[0].angleLeft, fov[0].angleRight, fov[0].angleUp, fov[0].angleDown, fov[1].angleLeft, fov[1].angleRight,
++	    fov[1].angleUp, fov[1].angleDown, eye[0].position.x, eye[0].position.y, eye[0].position.z, eye[1].position.x,
++	    eye[1].position.y, eye[1].position.z);
++}
++
++} // namespace
++
++bool rever_mp1::DeferAtInit()
++{
++	if (!rever_dxgi::LoaderLockHeld()) {
++		OOVR_LOG("Rever MP1: VR_Init outside the loader lock: the temporary graphics and the session made here, as always");
++		return false;
++	}
++	char value[16] = "";
++	const DWORD length = GetEnvironmentVariableA("REVER_MP1_OC_DEFER", value, (DWORD)sizeof(value));
++	if (length > 0 && length < sizeof(value) && strcmp(value, "0") == 0) {
++		OOVR_LOG("Rever MP1: VR_Init under the loader lock and REVER_MP1_OC_DEFER=0: the temporary graphics and the session "
++		         "made here, as before (DXGI refuses them inside a DllMain)");
++		return false;
++	}
++	reverMp1Key = ReverMp1ViewsKey();
++	reverMp1Since = std::chrono::steady_clock::now();
++	reverMp1Ever.store(true, std::memory_order_release);
++	reverMp1Deferred.store(true, std::memory_order_release);
++	OOVR_LOGF("Rever MP1: deferred: VR_Init runs under the loader lock (thread %lu, inside a DllMain: DXGI refuses factories "
++	          "and devices there); the temporary graphics and the session wait for the first OpenVR call outside it (views "
++	          "key %s)",
++	    (unsigned long)GetCurrentThreadId(), reverMp1Key.c_str());
++	return true;
++}
++
++bool rever_mp1::SessionDeferred()
++{
++	return reverMp1Deferred.load(std::memory_order_acquire);
++}
++
++bool rever_mp1::EverDeferred()
++{
++	return reverMp1Ever.load(std::memory_order_acquire);
++}
++
++bool rever_mp1::SessionReady(const char* where)
++{
++	return ReverMp1Ready(where, "no session yet (under the loader lock): answered without one");
++}
++
++void rever_mp1::OnOpenVRCall(const char* where)
++{
++	if (reverMp1Deferred.load(std::memory_order_acquire))
++		ReverMp1Ready(where, "called under the loader lock, no session yet");
++}
++
++bool rever_mp1::PinnedView(int eye, XrFovf* fov, XrPosef* eyeInHead)
++{
++	if (!reverMp1Pinned.load(std::memory_order_acquire))
++		return false;
++	const int index = eye == 1 ? 1 : 0;
++	if (fov)
++		*fov = reverMp1PinnedViews.fov[index];
++	if (eyeInHead)
++		*eyeInHead = reverMp1PinnedViews.eye[index];
++	return true;
++}
++
++bool rever_mp1::GameView(int eye, const char* where, XrFovf* fov, XrPosef* eyeInHead)
++{
++	if (PinnedView(eye, fov, eyeInHead))
++		return true;
++	if (SessionReady(where))
++		return false; // the session's own views, as before
++	// Under the loader lock with no session yet: the views are pinned now
++	{
++		std::lock_guard<std::mutex> lock(reverMp1ViewMutex);
++		if (!reverMp1Pinned.load(std::memory_order_acquire)) {
++			ReverMp1Views views{};
++			std::string why;
++			if (ReverMp1Load(views, why)) {
++				reverMp1PinnedFrom = "rever_mp1_views.txt, the views of this game's last session";
++				reverMp1PinnedFromFile = true;
++			} else {
++				OOVR_LOGF("Rever MP1: %s: the defaults", why.c_str());
++				views = ReverMp1Defaults();
++				reverMp1PinnedFrom = "the defaults";
++			}
++			reverMp1PinnedViews = views;
++			reverMp1Pinned.store(true, std::memory_order_release);
++			OOVR_LOGF("Rever MP1: %s: the game reads its views before the session exists: from %s, pinned for this whole run",
++			    where, reverMp1PinnedFrom);
++			ReverMp1LogViews("the pinned views", views.fov, views.eye);
++		}
++	}
++	return PinnedView(eye, fov, eyeInHead);
++}
++
++bool rever_mp1::DrawnView(int eye, const XrFovf& realFov, const XrPosef* realEyeInHead, XrFovf* fov, XrPosef* eyeInHead,
++    bool* moveEye)
++{
++	*moveEye = false;
++	XrFovf pinnedFov;
++	XrPosef pinnedEye;
++	if (!PinnedView(eye, &pinnedFov, &pinnedEye))
++		return false;
++	const bool otherFov = ReverMp1FovGap(pinnedFov, realFov) > 0.0005f;
++	*moveEye = realEyeInHead
++	    && (ReverMp1PoseGapMm(pinnedEye, *realEyeInHead) > 0.2f || ReverMp1TurnGap(pinnedEye, *realEyeInHead) > 1e-6f);
++	if (!otherFov && !*moveEye)
++		return false;
++	*fov = otherFov ? pinnedFov : realFov;
++	*eyeInHead = pinnedEye;
++	return true;
++}
++
++void rever_mp1::NoteRealViews(const XrView* views)
++{
++	if (!reverMp1Ever.load(std::memory_order_acquire) || reverMp1Noted.exchange(true))
++		return;
++	const XrFovf realFov[2] = { views[0].fov, views[1].fov };
++	const XrPosef realEye[2] = { views[0].pose, views[1].pose };
++	ReverMp1LogViews("the session's real views", realFov, realEye);
++	XrFovf pinnedFov[2];
++	XrPosef pinnedEye[2];
++	bool same = false;
++	if (PinnedView(0, &pinnedFov[0], &pinnedEye[0]) && PinnedView(1, &pinnedFov[1], &pinnedEye[1])) {
++		float fovGap = 0.0f, mm = 0.0f, turn = 0.0f;
++		for (int eye = 0; eye < 2; eye++) {
++			const float eyeFov = ReverMp1FovGap(pinnedFov[eye], realFov[eye]);
++			const float eyeMm = ReverMp1PoseGapMm(pinnedEye[eye], realEye[eye]);
++			const float eyeTurn = ReverMp1TurnGap(pinnedEye[eye], realEye[eye]);
++			fovGap = eyeFov > fovGap ? eyeFov : fovGap;
++			mm = eyeMm > mm ? eyeMm : mm;
++			turn = eyeTurn > turn ? eyeTurn : turn;
++		}
++		same = fovGap <= 0.0005f && mm <= 0.2f && turn <= 1e-6f;
++		OOVR_LOGF("Rever MP1: the views the game got before the session (%s) differ from the real ones by up to %.4f rad of "
++		          "field of view, %.2f mm and %.7f of eye pose: %s",
++		    reverMp1PinnedFrom, fovGap, mm, turn,
++		    same ? "the same views"
++		         : "each eye goes to the runtime with the field of view and the pose it was drawn with (the game keeps the "
++		           "eye layout it read)");
++	} else {
++		OOVR_LOG("Rever MP1: the game read no view before the session: its own views, as always");
++	}
++	if (!(same && reverMp1PinnedFromFile))
++		ReverMp1Save(views);
++}
++
++void rever_mp1::Forget()
++{
++	if (reverMp1Deferred.exchange(false))
++		OOVR_LOG("Rever MP1: OpenVR shut down with the session still deferred: it was never made");
++}
++#else
++bool rever_mp1::DeferAtInit() { return false; }
++bool rever_mp1::SessionDeferred() { return false; }
++bool rever_mp1::EverDeferred() { return false; }
++bool rever_mp1::SessionReady(const char*) { return true; }
++void rever_mp1::OnOpenVRCall(const char*) {}
++bool rever_mp1::PinnedView(int, XrFovf*, XrPosef*) { return false; }
++bool rever_mp1::GameView(int, const char*, XrFovf*, XrPosef*) { return false; }
++bool rever_mp1::DrawnView(int, const XrFovf&, const XrPosef*, XrFovf*, XrPosef*, bool* moveEye)
++{
++	*moveEye = false;
++	return false;
++}
++void rever_mp1::NoteRealViews(const XrView*) {}
++void rever_mp1::Forget() {}
++#endif
++
+ IBackend* DrvOpenXR::CreateOpenXRBackend(const char* startupInfo)
+ {
+ 	ReverApplySessionEnvironment();
+@@ -349,11 +764,17 @@ IBackend* DrvOpenXR::CreateOpenXRBackend(const char* startupInfo)
+ #error No available temporary graphics implementation
+ #endif
+ 
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): VR_Init under the loader lock (inside a DllMain), where DXGI
++	// refuses factories and devices: the temporary graphics (XrBackend's constructor) and the session below wait for the
++	// first OpenVR call outside it (rever_mp1::SessionReady). Otherwise, as always.
++	rever_mp1::DeferAtInit();
++
+ 	// Build a backend that works with OpenXR
+ 	currentBackend = new XrBackend(useVulkanTmpGfx, useD3D11TmpGfx);
+ 
+ 	// Setup our OpenXR session
+-	SetupSession();
++	if (!rever_mp1::SessionDeferred())
++		SetupSession();
+ 	handleStartupInfo(startupInfo);
+ 
+ 	return currentBackend;
+@@ -429,6 +850,8 @@ void DrvOpenXR::ShutdownSession()
+ 
+ void DrvOpenXR::FullShutdown()
+ {
++	rever_mp1::Forget(); // Rever VR (KB MP1-007): a session still deferred is never made now
++
+ 	if (xr_session.get())
+ 		ShutdownSession();
+ 
+diff --git a/DrvOpenXR/XrBackend.cpp b/DrvOpenXR/XrBackend.cpp
+index bd33da1..422f1fc 100644
+--- a/DrvOpenXR/XrBackend.cpp
++++ b/DrvOpenXR/XrBackend.cpp
+@@ -27,8 +27,11 @@
+ #include "../OpenOVR/Reimpl/BaseOverlay.h"
+ #include "../OpenOVR/Reimpl/BaseSystem.h"
+ #include "../OpenOVR/convert.h"
++#include "../OpenOVR/Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ #include "generated/static_bases.gen.h"
+ 
++#include <glm/gtc/quaternion.hpp>
++
+ #include "generated/interfaces/IVRCompositor_018.h"
+ 
+ #include "tmp_gfx/TemporaryGraphics.h"
+@@ -55,20 +58,12 @@ XrBackend::XrBackend(bool useVulkanTmpGfx, bool useD3D11TmpGfx)
+ 	memset(projectionViews, 0, sizeof(projectionViews));
+ 
+ 	// setup temporaryGraphics
+-
+-#if defined(SUPPORT_VK)
+-	if (useVulkanTmpGfx) {
+-		temporaryGraphics = std::make_unique<TemporaryVk>();
+-	}
+-#endif
+-
+-#if defined(SUPPORT_DX) && defined(SUPPORT_DX11)
+-	if (!temporaryGraphics && useD3D11TmpGfx) {
+-		temporaryGraphics = std::make_unique<TemporaryD3D11>();
+-	}
+-#endif
+-
+-	OOVR_FALSE_ABORT(temporaryGraphics);
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): not here when VR_Init runs under the loader lock (DXGI refuses
++	// devices inside a DllMain): rever_mp1::SessionReady makes them at the first OpenVR call outside it
++	reverMp1UseVulkanTmpGfx = useVulkanTmpGfx;
++	reverMp1UseD3D11TmpGfx = useD3D11TmpGfx;
++	if (!rever_mp1::SessionDeferred())
++		ReverMp1CreateTemporaryGraphics();
+ 
+ 	// setup the device indexes
+ 	for (vr::TrackedDeviceIndex_t i = 0; i < vr::k_unMaxTrackedDeviceCount; i++) {
+@@ -94,6 +89,25 @@ XrBackend::~XrBackend()
+ 	temporaryGraphics.reset();
+ }
+ 
++// The constructor's temporary graphics, as they always were (Rever VR, KB MP1-007: also called later, outside the loader
++// lock, when VR_Init ran under it)
++void XrBackend::ReverMp1CreateTemporaryGraphics()
++{
++#if defined(SUPPORT_VK)
++	if (reverMp1UseVulkanTmpGfx) {
++		temporaryGraphics = std::make_unique<TemporaryVk>();
++	}
++#endif
++
++#if defined(SUPPORT_DX) && defined(SUPPORT_DX11)
++	if (!temporaryGraphics && reverMp1UseD3D11TmpGfx) {
++		temporaryGraphics = std::make_unique<TemporaryD3D11>();
++	}
++#endif
++
++	OOVR_FALSE_ABORT(temporaryGraphics);
++}
++
+ XrSessionState XrBackend::GetSessionState()
+ {
+ 	return sessionState;
+@@ -389,6 +403,37 @@ void XrBackend::CheckOrInitCompositors(const vr::Texture_t* tex)
+ 	}
+ }
+ 
++// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): in a process whose VR_Init deferred the session, the game may have
++// read its fields of view and eye offsets before the session existed (pinned ones, rever_mp1::GameView); the mod builds
++// its eye layout once, from them. Each eye then goes to the runtime with the field of view and the eye pose it was drawn
++// with (the runtime crops or extends a view drawn with another field of view to its own). The first valid views are
++// logged against the pinned ones and saved for the next start (rever_mp1::NoteRealViews).
++static void ReverMp1DrawnViews(XrCompositionLayerProjectionView* layerViews, bool layerPosesValid)
++{
++	const XruCachedViews head = xr_gbl->GetCachedViews(xr_gbl->viewSpace);
++	const XrViewStateFlags valid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
++	const bool headValid = (head.viewState.viewStateFlags & valid) == valid && head.viewCount == XruEyeCount;
++	if (headValid)
++		rever_mp1::NoteRealViews(head.views.data());
++	for (int eye = 0; eye < XruEyeCount; eye++) {
++		XrFovf fov;
++		XrPosef drawnInHead;
++		bool moveEye = false;
++		const XrPosef* realInHead = headValid && layerPosesValid ? &head.views[eye].pose : nullptr;
++		if (!rever_mp1::DrawnView(eye, layerViews[eye].fov, realInHead, &fov, &drawnInHead, &moveEye))
++			continue;
++		layerViews[eye].fov = fov;
++		if (!moveEye)
++			continue;
++		// The head in the projection space is this eye's real pose there less its real pose in the head; the eye goes
++		// where the game drew it from: the head plus the pinned pose in the head
++		const glm::quat headTurn = X2G_quat(layerViews[eye].pose.orientation) * glm::conjugate(X2G_quat(realInHead->orientation));
++		const glm::vec3 headAt = X2G_v3f(layerViews[eye].pose.position) - headTurn * X2G_v3f(realInHead->position);
++		layerViews[eye].pose.orientation = G2X_quat(headTurn * X2G_quat(drawnInHead.orientation));
++		layerViews[eye].pose.position = G2X_v3f(headAt + headTurn * X2G_v3f(drawnInHead.position));
++	}
++}
++
+ void XrBackend::WaitForTrackingData()
+ {
+ 	// Make sure the OpenXR session is active before doing anything else, and if not then skip
+@@ -441,6 +486,13 @@ void XrBackend::WaitForTrackingData()
+ 		projectionViews[eye].pose = pose;
+ 	}
+ 
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): VR_Init deferred the session (it ran under the loader lock) and
++	// the game may have read its views before the session existed: each eye goes with the view it was drawn with
++	if (rever_mp1::EverDeferred()) {
++		const XrViewStateFlags valid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
++		ReverMp1DrawnViews(projectionViews, (viewState.viewStateFlags & valid) == valid);
++	}
++
+ 	// If we're not on the game's graphics API yet, don't actually mark us as having started the frame.
+ 	// Instead, set a different flag so we'll call this method again when it's available.
+ 	if (!usingApplicationGraphicsAPI) {
+@@ -593,6 +645,10 @@ void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
+ 
+ IBackend::openvr_enum_t XrBackend::SetSkyboxOverride(const vr::Texture_t* pTextures, uint32_t unTextureCount)
+ {
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): nothing shown
++	if (!rever_mp1::SessionReady("XrBackend::SetSkyboxOverride"))
++		return 0;
++
+ 	// Needed for rFactor2 loading screens
+ 	if (unTextureCount && pTextures) {
+ 		CheckOrInitCompositors(pTextures);
+@@ -736,6 +792,10 @@ bool XrBackend::GetPlayAreaPoints(vr::HmdVector3_t* points, int* count)
+ 	if (count)
+ 		*count = 0;
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): no play area yet
++	if (!rever_mp1::SessionReady("XrBackend::GetPlayAreaPoints"))
++		return false;
++
+ 	XrExtent2Df bounds;
+ 	XrResult res = xrGetReferenceSpaceBoundsRect(xr_session.get(), XR_REFERENCE_SPACE_TYPE_STAGE, &bounds);
+ 
+@@ -778,6 +838,10 @@ bool XrBackend::IsInputAvailable()
+ 
+ void XrBackend::PumpEvents()
+ {
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): no events
++	if (!rever_mp1::SessionReady("XrBackend::PumpEvents"))
++		return;
++
+ 	// Poll for OpenXR events
+ 	// TODO filter by session?
+ 	while (true) {
+@@ -976,6 +1040,11 @@ bool XrBackend::IsGraphicsConfigured()
+ 
+ void XrBackend::OnOverlayTexture(const vr::Texture_t* texture)
+ {
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): the overlay keeps its
++	// texture and is set up at a later call
++	if (!rever_mp1::SessionReady("XrBackend::OnOverlayTexture"))
++		return;
++
+ 	if (!usingApplicationGraphicsAPI)
+ 		CheckOrInitCompositors(texture);
+ }
+@@ -1188,6 +1257,11 @@ void XrBackend::CreateGenericTrackers()
+ 
+ void XrBackend::MaybeRestartForInputs()
+ {
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): the session made
++	// later binds the inputs itself (DrvOpenXR::SetupSession)
++	if (!rever_mp1::SessionReady("XrBackend::MaybeRestartForInputs"))
++		return;
++
+ 	// if we haven't attached any actions to the session (infoSet or game actions), no need to restart
+ 	const std::lock_guard<std::mutex> lock(inputRestartMutex);
+ 	BaseInput* input = GetUnsafeBaseInput();
+@@ -1296,6 +1370,10 @@ void XrBackend::VkGetPhysicalDevice(VkInstance instance, VkPhysicalDevice* out)
+ {
+ 	*out = VK_NULL_HANDLE;
+ 
++	// Rever VR (KB MP1-007): no temporary graphics yet (VR_Init deferred them; this call under the loader lock): no device
++	if (!rever_mp1::SessionReady("XrBackend::VkGetPhysicalDevice"))
++		return;
++
+ 	TemporaryVk* vk = temporaryGraphics->GetAsVk();
+ 	if (vk == nullptr)
+ 		OOVR_ABORT("Not using temporary Vulkan instance");
+diff --git a/DrvOpenXR/XrBackend.h b/DrvOpenXR/XrBackend.h
+index 7224d63..4fb56e8 100644
+--- a/DrvOpenXR/XrBackend.h
++++ b/DrvOpenXR/XrBackend.h
+@@ -51,6 +51,10 @@ public:
+ 
+ 	const void* GetCurrentGraphicsBinding();
+ 
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): the temporary graphics, made by the constructor as always, or
++	// later, outside the loader lock, by rever_mp1::SessionReady when VR_Init ran under it (DXGI refuses devices there)
++	void ReverMp1CreateTemporaryGraphics();
++
+ 	void RegisterOverlayCompositor(std::shared_ptr<Compositor> compositor);
+ 	void UnregisterOverlayCompositor(std::shared_ptr<Compositor> compositor);
+ 
+@@ -107,6 +111,10 @@ private:
+ 	// Whether we've restarted the session to use the application's rendering API yet
+ 	bool usingApplicationGraphicsAPI = false;
+ 
++	// Rever VR (KB MP1-007): which temporary graphics VR_Init chose, kept for ReverMp1CreateTemporaryGraphics
++	bool reverMp1UseVulkanTmpGfx = false;
++	bool reverMp1UseD3D11TmpGfx = false;
++
+ 	// The views for the two main eye layers
+ 	XrCompositionLayerProjectionView projectionViews[XruEyeCount];
+ 
+diff --git a/DrvOpenXR/XrHMD.cpp b/DrvOpenXR/XrHMD.cpp
+index 9568eaf..3e5167c 100644
+--- a/DrvOpenXR/XrHMD.cpp
++++ b/DrvOpenXR/XrHMD.cpp
+@@ -5,6 +5,7 @@
+ #include "XrHMD.h"
+ 
+ #include "../OpenOVR/Misc/Config.h"
++#include "../OpenOVR/Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ #include "../OpenOVR/Misc/xrmoreutils.h"
+ #include "../OpenOVR/Reimpl/BaseSystem.h"
+ #include "../OpenOVR/convert.h"
+@@ -26,15 +27,20 @@ vr::HmdMatrix44_t XrHMD::GetProjectionMatrix(vr::EVREye eEye, float fNearZ, floa
+ 	if (eEye < 0 || (int)eEye >= 2)
+ 		eEye = vr::Eye_Left;
+ 
+-	const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->seatedSpace);
+-	const std::array<XrView, XruEyeCount>& views = cachedViews.views;
+-	OOVR_FALSE_ABORT(cachedViews.viewCount == XruEyeCount);
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): the field of view the game got before the session existed
++	// (VR_Init under the loader lock), pinned for the whole run; otherwise the session's, as before
++	XrFovf fov;
++	if (!rever_mp1::GameView((int)eEye, "XrHMD::GetProjectionMatrix", &fov, nullptr)) {
++		const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->seatedSpace);
++		const std::array<XrView, XruEyeCount>& views = cachedViews.views;
++		OOVR_FALSE_ABORT(cachedViews.viewCount == XruEyeCount);
++		fov = views[eEye].fov;
++	}
+ 
+ 	// Build the projection matrix
+ 	// It looks like there aren't any functions in glm that can take different l/r/t/b FOV values, so do it ourselves
+ 	// Also calculate the projection matrix as row major (so one column determines one value when multiplied with a
+ 	// vector) and then transpose it back to being a column-major vector.
+-	const XrFovf& fov = views[eEye].fov;
+ 
+ 	float twoNear = fNearZ * 2;
+ 	float tanL = tanf(fov.angleLeft);
+@@ -81,11 +87,15 @@ void XrHMD::GetProjectionRaw(vr::EVREye eEye, float* pfLeft, float* pfRight, flo
+ 		eEye = vr::Eye_Left;
+ 
+ 	// TODO deduplicate with GetProjectionMatrix
+-	const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->seatedSpace);
+-	const std::array<XrView, XruEyeCount>& views = cachedViews.views;
+-	OOVR_FALSE_ABORT(cachedViews.viewCount == XruEyeCount);
+-
+-	const XrFovf& fov = views[eEye].fov;
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): the field of view the game got before the session existed
++	// (VR_Init under the loader lock), pinned for the whole run; otherwise the session's, as before
++	XrFovf fov;
++	if (!rever_mp1::GameView((int)eEye, "XrHMD::GetProjectionRaw", &fov, nullptr)) {
++		const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->seatedSpace);
++		const std::array<XrView, XruEyeCount>& views = cachedViews.views;
++		OOVR_FALSE_ABORT(cachedViews.viewCount == XruEyeCount);
++		fov = views[eEye].fov;
++	}
+ 
+ 	/**
+ 	 * With a straight passthrough:
+@@ -129,6 +139,13 @@ vr::HmdMatrix34_t XrHMD::GetEyeToHeadTransform(vr::EVREye eEye)
+ 	static XrTime time = ~0; // Don't set to zero by default, otherwise we'll return an identity matrix before the first frame
+ 	static XrView views[XruEyeCount] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
+ 
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): the eye's pose in the head the game got before the session
++	// existed (VR_Init under the loader lock; never the wait below there: no session comes while that lock is held),
++	// pinned for the whole run; otherwise the session's, as before
++	XrPosef reverEye;
++	if (rever_mp1::GameView(eEye == vr::Eye_Right ? 1 : 0, "XrHMD::GetEyeToHeadTransform", nullptr, &reverEye))
++		return G2S_m34(X2G_om34_pose(reverEye));
++
+ 	while (!xr_gbl) {
+ 		using namespace std::chrono_literals;
+ 		std::this_thread::sleep_for(20ms);
+@@ -169,6 +186,11 @@ vr::HiddenAreaMesh_t XrHMD::GetHiddenAreaMesh(vr::EVREye eEye, vr::EHiddenAreaMe
+ 		return vr::HiddenAreaMesh_t{ nullptr, 0 };
+ 	}
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): no mask, as without
++	// the extension
++	if (!rever_mp1::SessionReady("XrHMD::GetHiddenAreaMesh"))
++		return vr::HiddenAreaMesh_t{ nullptr, 0 };
++
+ 	// TODO verify the line loop mode works properly
+ 
+ 	XrVisibilityMaskTypeKHR xrType;
+@@ -262,6 +284,19 @@ void XrHMD::GetPose(vr::ETrackingUniverseOrigin origin, vr::TrackedDevicePose_t*
+ 	   still avoid the problem of xr_gbl being null, which should only happen on session restart anyway.
+ 	   Perhaps redesigning the locking mechanism would be a more fruitful venture in the future.
+ 	*/
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): no session yet (VR_Init deferred it; this call under the loader
++	// lock, where the wait below would never end): the headset connected, its pose not valid yet
++	if (!rever_mp1::SessionReady("XrHMD::GetPose")) {
++		vr::TrackedDevicePose_t notYet{};
++		notYet.mDeviceToAbsoluteTracking.m[0][0] = 1.0f;
++		notYet.mDeviceToAbsoluteTracking.m[1][1] = 1.0f;
++		notYet.mDeviceToAbsoluteTracking.m[2][2] = 1.0f;
++		notYet.eTrackingResult = vr::TrackingResult_Uninitialized;
++		notYet.bPoseIsValid = false;
++		notYet.bDeviceIsConnected = true;
++		*pose = notYet;
++		return;
++	}
+ 	while (!xr_gbl) {
+ 		using namespace std::chrono_literals;
+ 		std::this_thread::sleep_for(20ms);
+@@ -271,6 +306,12 @@ void XrHMD::GetPose(vr::ETrackingUniverseOrigin origin, vr::TrackedDevicePose_t*
+ 
+ float XrHMD::GetIPD()
+ {
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): the eyes the game got before the session existed (VR_Init under
++	// the loader lock), pinned for the whole run; otherwise the session's, as before
++	XrPosef reverLeft, reverRight;
++	if (rever_mp1::GameView(0, "XrHMD::GetIPD", nullptr, &reverLeft) && rever_mp1::GameView(1, "XrHMD::GetIPD", nullptr, &reverRight))
++		return reverRight.position.x - reverLeft.position.x;
++
+ 	const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->viewSpace);
+ 	const XrViewState& state = cachedViews.viewState;
+ 	const std::array<XrView, XruEyeCount>& views = cachedViews.views;
+diff --git a/OpenOVR/Misc/rever_mp1_defer.h b/OpenOVR/Misc/rever_mp1_defer.h
+new file mode 100644
+index 0000000..43276ce
+--- /dev/null
++++ b/OpenOVR/Misc/rever_mp1_defer.h
+@@ -0,0 +1,65 @@
++// Rever VR - Max Payne 1's OpenComposite (2026-12-03, KB MP1-007, native/opencomposite_rever/README_MP1.md).
++//
++// VR_Init inside a DllMain. Max Payne's graphics driver (e2driver\e2_d3d8_driver_mfc.dll, an MFC DLL) calls
++// Direct3DCreate8 while it loads, and Max Payne 1 VR starts OpenVR right there (MPVR_Initialize: VR_Init, its
++// interfaces, the eyes' offsets, projections and render size, all before the DLL finished loading). With the loader
++// lock held DXGI refuses factories and devices (0x887A0001 DXGI_ERROR_INVALID_CALL, opencomposite.log 2026-12-03 21:17),
++// so OpenComposite's temporary D3D11 device could not be made and VR_Init aborted ("OOVR_FAILED_DX_ABORT failed on:
++// createDeviceRes"). SteamVR's VR_Init makes no graphics device: the mod works there.
++//
++// Here, when VR_Init runs under the loader lock, neither the temporary graphics nor the first session are made there.
++// The first OpenVR call outside the loader lock makes them (the very code VR_Init runs, once, under a mutex), and the
++// game's first Submit then moves the session to the game's own device as OpenComposite always does. Until then a call
++// made under the loader lock is answered without a session: the headset connected with its pose not valid yet, no
++// events, no inputs, no hidden-area mesh, frames dropped. The fields of view and eye offsets the game reads there come
++// from the views of this game's last session (rever_mp1_views.txt next to OpenComposite's logs, the same runtime and
++// headset) or from defaults; they stay pinned for the whole process (the mod builds its eye layout once, from them),
++// and each eye goes to the runtime with the field of view and the pose it was drawn with. Without the loader lock at
++// VR_Init, or with REVER_MP1_OC_DEFER=0, nothing of this runs: OpenComposite as before.
++#pragma once
++
++#include <openxr/openxr.h>
++
++namespace rever_mp1 {
++
++// DrvOpenXR::CreateOpenXRBackend, before the backend is built: true (logged "Rever MP1: deferred ...") when VR_Init
++// runs under the loader lock and the session is to wait
++bool DeferAtInit();
++
++// VR_Init deferred the session and it is not made yet
++bool SessionDeferred();
++
++// This process deferred its session at VR_Init (stays true after the session is made)
++bool EverDeferred();
++
++// The session exists or never waited: true. Waiting and outside the loader lock: the temporary graphics and the
++// session are made now (logged "Rever MP1: session created at <where>") and true. Waiting and under the loader lock:
++// false (logged once per caller): the caller answers without a session.
++bool SessionReady(const char* where);
++
++// Every OpenVR interface call (the generated stubs, stubs.gen.cpp): the waiting session is made at the first call
++// outside the loader lock. Nothing when the session never waited.
++void OnOpenVRCall(const char* where);
++
++// The view the game gets for an eye (0 left, 1 right): its field of view and the eye's pose in the head. True with the
++// pinned one when the game read a view before the session existed (from then on, for the whole process); false
++// otherwise: the caller reads the session's own views, as before. Either pointer may be null.
++bool GameView(int eye, const char* where, XrFovf* fov, XrPosef* eyeInHead);
++
++// The pinned view of an eye, if the game got one before the session existed (no session logic, for the frame loop)
++bool PinnedView(int eye, XrFovf* fov, XrPosef* eyeInHead);
++
++// The frame loop (XrBackend::WaitForTrackingData): an eye's real field of view and, when valid (else null), its real
++// pose in the head. True when the game drew that eye with a pinned view that differs: *fov is the field of view it was
++// drawn with, *eyeInHead the eye's pose in the head it was drawn from, and *moveEye says whether that pose differs too
++// (only with a real pose given). False: the real view, as before.
++bool DrawnView(int eye, const XrFovf& realFov, const XrPosef* realEyeInHead, XrFovf* fov, XrPosef* eyeInHead, bool* moveEye);
++
++// The session's real views (both eyes in the head, valid ones): the first time, compared with the pinned ones (logged)
++// and saved for the next start of the game. Only in a process that deferred its session.
++void NoteRealViews(const XrView* views);
++
++// OpenVR shut down (DrvOpenXR::FullShutdown): a session still waited for is never made
++void Forget();
++
++} // namespace rever_mp1
+diff --git a/OpenOVR/Reimpl/BaseChaperoneSetup.cpp b/OpenOVR/Reimpl/BaseChaperoneSetup.cpp
+index 61b08a6..21d3ae2 100644
+--- a/OpenOVR/Reimpl/BaseChaperoneSetup.cpp
++++ b/OpenOVR/Reimpl/BaseChaperoneSetup.cpp
+@@ -4,6 +4,7 @@
+ #include "BaseChaperoneSetup.h"
+ 
+ #include "convert.h"
++#include "Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ 
+ #include <string>
+ 
+@@ -35,6 +36,13 @@ bool BaseChaperoneSetup::GetLiveCollisionBoundsInfo(VR_OUT_ARRAY_COUNT(punQuadsC
+ 
+ 	// TODO better find out what this method does
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): no bounds yet
++	if (!rever_mp1::SessionReady("BaseChaperoneSetup::GetLiveCollisionBoundsInfo")) {
++		if (punQuadsCount)
++			*punQuadsCount = 0;
++		return false;
++	}
++
+ 	XrExtent2Df bounds;
+ 	XrResult result = xrGetReferenceSpaceBoundsRect(xr_session.get(), XR_REFERENCE_SPACE_TYPE_STAGE, &bounds);
+ 
+diff --git a/OpenOVR/Reimpl/BaseCompositor.cpp b/OpenOVR/Reimpl/BaseCompositor.cpp
+index 8d2ec16..f14e442 100644
+--- a/OpenOVR/Reimpl/BaseCompositor.cpp
++++ b/OpenOVR/Reimpl/BaseCompositor.cpp
+@@ -31,6 +31,7 @@ using glm::vec4;
+ #include "BaseClientCore.h"
+ #include "Drivers/Backend.h"
+ #include "Misc/ScopeGuard.h"
++#include "Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ 
+ using namespace vr;
+ using namespace IVRCompositor_022;
+@@ -239,6 +240,11 @@ std::unique_ptr<Compositor> BaseCompositor::CreateCompositorAPI(const vr::Textur
+ 
+ ovr_enum_t BaseCompositor::Submit(EVREye eye, const Texture_t* texture, const VRTextureBounds_t* bounds, EVRSubmitFlags submitFlags)
+ {
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): no session yet (VR_Init deferred it; this call under the loader
++	// lock): the frame is dropped, before any session lock is taken
++	if (!rever_mp1::SessionReady("BaseCompositor::Submit"))
++		return VRCompositorError_None;
++
+ 	if (BaseClientCore::appType == vr::VRApplication_Background) {
+ 		OOVR_ABORT("Error - application with type VRApplication_Background should not be submitting!");
+ 	}
+diff --git a/OpenOVR/Reimpl/BaseInput.cpp b/OpenOVR/Reimpl/BaseInput.cpp
+index 0d5993c..7a35900 100644
+--- a/OpenOVR/Reimpl/BaseInput.cpp
++++ b/OpenOVR/Reimpl/BaseInput.cpp
+@@ -31,6 +31,7 @@
+ #include <utility>
+ 
+ #include "Misc/xrmoreutils.h"
++#include "Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ 
+ // Use RenderModels for the pose offsets, which are the same as component positions
+ #include "BaseRenderModels.h"
+@@ -716,6 +717,11 @@ void BaseInput::BindInputsForSession()
+ 	if (restartingSession || !hasLoadedActions)
+ 		return;
+ 
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): no session yet (VR_Init deferred it; this call under the loader
++	// lock): DrvOpenXR::SetupSession binds these inputs when it makes the session
++	if (!rever_mp1::SessionReady("BaseInput::BindInputsForSession"))
++		return;
++
+ 	// Since the session has changed, any actionspaces we previously created are now invalid
+ 	for (const std::unique_ptr<Action>& action : actions.GetItems()) {
+ 		action->actionSpaces.clear();
+@@ -1302,6 +1308,11 @@ EVRInputError BaseInput::UpdateActionState(VR_ARRAY_COUNT(unSetCount) VRActiveAc
+ 
+ 	OOVR_FALSE_ABORT(sizeof(*pSets) == unSizeOfVRSelectedActionSet_t);
+ 
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): no session yet (VR_Init deferred it; this call under the loader
++	// lock): nothing to sync, every action stays inactive
++	if (!rever_mp1::SessionReady("BaseInput::UpdateActionState"))
++		return vr::VRInputError_None;
++
+ 	// Make sure all the ActionSets have the same priority, since we don't have any way around that right now
+ 	if (unSetCount > 1) {
+ 		int priority = pSets[0].nPriority;
+@@ -1594,6 +1605,10 @@ EVRInputError BaseInput::GetDigitalActionData(VRActionHandle_t action, InputDigi
+ 	ZeroMemory(pActionData, unActionDataSize);
+ 	OOVR_FALSE_ABORT(unActionDataSize == sizeof(*pActionData));
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): not active
++	if (!rever_mp1::SessionReady("BaseInput::GetDigitalActionData"))
++		return vr::VRInputError_None;
++
+ 	XrActionStateGetInfo getInfo = { XR_TYPE_ACTION_STATE_GET_INFO };
+ 	getInfo.action = act->xr;
+ 
+@@ -1662,6 +1677,10 @@ EVRInputError BaseInput::GetAnalogActionData(VRActionHandle_t action, InputAnalo
+ 	ZeroMemory(pActionData, unActionDataSize);
+ 	OOVR_FALSE_ABORT(unActionDataSize == sizeof(*pActionData));
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): not active
++	if (!rever_mp1::SessionReady("BaseInput::GetAnalogActionData"))
++		return vr::VRInputError_None;
++
+ 	XrActionStateGetInfo getInfo = { XR_TYPE_ACTION_STATE_GET_INFO };
+ 	getInfo.action = act->xr;
+ 
+@@ -1820,6 +1839,10 @@ EVRInputError BaseInput::GetPoseActionData(VRActionHandle_t action, ETrackingUni
+ 	ZeroMemory(pActionData, unActionDataSize);
+ 	OOVR_FALSE_ABORT(unActionDataSize == sizeof(*pActionData));
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): not active, no pose
++	if (!rever_mp1::SessionReady("BaseInput::GetPoseActionData"))
++		return vr::VRInputError_None;
++
+ 	if (act->type == ActionType::Skeleton) {
+ 		std::shared_ptr<ITrackedDevice> dev = BackendManager::Instance().GetDeviceByHand(act->skeletalHand);
+ 		if (!dev)
+@@ -2297,6 +2320,10 @@ EVRInputError BaseInput::TriggerHapticVibrationAction(VRActionHandle_t action, f
+ {
+ 	GET_ACTION_FROM_HANDLE(act, action);
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): no vibration
++	if (!rever_mp1::SessionReady("BaseInput::TriggerHapticVibrationAction"))
++		return vr::VRInputError_None;
++
+ 	if (act->type != ActionType::Vibration) {
+ 		OOVR_ABORTF("Cannot trigger vibration on non-vibration (type=%d) action '%s'", static_cast<int>(act->type), act->fullName.c_str());
+ 	}
+@@ -2679,6 +2706,10 @@ bool BaseInput::GetLegacyControllerState(vr::TrackedDeviceIndex_t controllerDevi
+ 	static int i = 0;
+ 	state->unPacketNum = i++; // Not exactly thread safe
+ 
++	// Rever VR (KB MP1-007): no session yet (VR_Init deferred it; this call under the loader lock): an empty state
++	if (!rever_mp1::SessionReady("BaseInput::GetLegacyControllerState"))
++		return false;
++
+ 	// TODO for performance reasons, is it worth grabbing the results once and reusing them until xrSyncActions is called?
+ 
+ 	int hand = DeviceIndexToHandId(controllerDeviceIndex);
+diff --git a/OpenOVR/Reimpl/BaseSystem.cpp b/OpenOVR/Reimpl/BaseSystem.cpp
+index a43ea9b..c7b0235 100644
+--- a/OpenOVR/Reimpl/BaseSystem.cpp
++++ b/OpenOVR/Reimpl/BaseSystem.cpp
+@@ -29,6 +29,7 @@
+ #endif
+ 
+ #include "Misc/xr_ext.h"
++#include "Misc/rever_mp1_defer.h" // Rever VR: VR_Init under the loader lock (KB MP1-007)
+ 
+ using namespace vr;
+ 
+@@ -236,6 +237,11 @@ void BaseSystem::GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin toOrigi
+ 
+ HmdMatrix34_t BaseSystem::GetSeatedZeroPoseToStandingAbsoluteTrackingPose()
+ {
++	// Rever VR (Max Payne 1's OpenComposite, KB MP1-007): no session yet (VR_Init deferred it; this call under the loader
++	// lock): the seated origin on the standing one
++	if (!rever_mp1::SessionReady("BaseSystem::GetSeatedZeroPoseToStandingAbsoluteTrackingPose"))
++		return G2S_m34(glm::mat4(1.0f));
++
+ 	glm::mat4 m;
+ 	XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION, nullptr, 0, {} };
+ 
+diff --git a/scripts/stubs.py b/scripts/stubs.py
+index f7edb8f..bf53db1 100644
+--- a/scripts/stubs.py
++++ b/scripts/stubs.py
+@@ -91,6 +91,8 @@ with open(output_dir / "stubs.gen.cpp", "w", newline='\n') as impl:
+     impl.write('#include "Reimpl/Interfaces.h"\n')
+     impl.write(f'#include "{bases_header_fn.name}"\n')
+     impl.write('#include "Misc/Config.h"\n')
++    # Rever VR (Max Payne 1's OpenComposite, KB MP1-007): rever_mp1::OnOpenVRCall in every stub
++    impl.write('#include "Misc/rever_mp1_defer.h"\n')
+ 
+     for iface in interfaces:
+         codegen.write_stubs(impl, iface)
+diff --git a/scripts/stubs/codegen.py b/scripts/stubs/codegen.py
+index 39cebd4..d783294 100644
+--- a/scripts/stubs/codegen.py
++++ b/scripts/stubs/codegen.py
+@@ -104,7 +104,15 @@ std::shared_ptr<{cls}> GetCreate{getter_name}() {{
+             if namespace in f.return_type:
+                 return_str += f" ({f.return_type})"
+ 
++            # Rever VR (Max Payne 1's OpenComposite, KB MP1-007): VR_Init under the loader lock deferred the session;
++            # the first OpenVR call outside it makes it (nothing when it never waited). Not IVRClientCore: VR_Init
++            # and VR_Shutdown go through it.
++            rever_mp1 = ""
++            if iface.name != "ClientCore":
++                rever_mp1 = f"\trever_mp1::OnOpenVRCall(\"{ver.namespace()}::{f.name}\");\n"
++
+             fi.write(f"{f.return_type} {cname}::{f.name}({f.args_str()}) {{\n"
++                     f"{rever_mp1}"
+                      "\tif (oovr_global_configuration.LogAllOpenVRCalls())\n"
+                      f"\t\tOOVR_LOG(\"Entered function (from interface {ver.namespace()})\");\n"
+                      f"\t{return_str} base->{f.name}({nargs});\n}}\n")
